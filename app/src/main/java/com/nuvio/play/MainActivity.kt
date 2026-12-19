@@ -283,20 +283,20 @@ class MainActivity : AppCompatActivity() {
         val col = LinearLayout(this)
         col.orientation = LinearLayout.VERTICAL
         col.gravity = Gravity.CENTER_HORIZONTAL
-        col.setPadding(dp(32), dp(24), dp(32), dp(24))
+        col.setPadding(dp(24), dp(16), dp(24), dp(16))
         col.background = GradientDrawable(
             GradientDrawable.Orientation.TL_BR,
             intArrayOf(navy, navy2, Color.parseColor("#062A5E")))
 
-        val logo = text("N PLAY", 54f, Color.WHITE, true)
+        val logo = text("N PLAY", 46f, Color.WHITE, true)
         logo.gravity = Gravity.CENTER
         col.addView(logo)
-        val sub = text("NUVIO IA", 20f, red, true)
+        val sub = text("NUVIO IA", 17f, red, true)
         sub.gravity = Gravity.CENTER
         col.addView(sub)
-        val phrase = text("Assista tudo. Sem complicação.", 18f, silver)
+        val phrase = text("Assista tudo. Sem complicação.", 15f, silver)
         phrase.gravity = Gravity.CENTER
-        phrase.setPadding(0, dp(10), 0, dp(18))
+        phrase.setPadding(0, dp(8), 0, dp(14))
         col.addView(phrase)
 
         val status = text(
@@ -305,11 +305,11 @@ class MainActivity : AppCompatActivity() {
         status.gravity = Gravity.CENTER
         status.setPadding(0, dp(12), 0, 0)
 
-        val enter = text("ENTRAR", 30f, Color.WHITE, true)
+        val enter = text("ENTRAR", 21f, Color.WHITE, true)
         enter.gravity = Gravity.CENTER
         enter.isFocusable = true
         enter.isClickable = true
-        enter.setPadding(dp(56), dp(12), dp(56), dp(12))
+        enter.setPadding(dp(28), 0, dp(28), 0)
         enter.background = bg(Color.parseColor("#005FC4"), 14, cyan)
         enter.setOnFocusChangeListener { v, has ->
             v.background = if (has) {
@@ -324,8 +324,14 @@ class MainActivity : AppCompatActivity() {
         enter.setOnClickListener {
             if (canEnter) showCatalog("inicio") else tryLogin()
         }
-        col.addView(enter)
-        col.addView(status)
+        // Botao normal: largura fixa proporcional e
+        // centralizado, nunca ocupando a tela toda.
+        val enterLp = LinearLayout.LayoutParams(dp(260), dp(54))
+        enterLp.gravity = Gravity.CENTER_HORIZONTAL
+        col.addView(enter, enterLp)
+        val statusLp = LinearLayout.LayoutParams(-2, -2)
+        statusLp.gravity = Gravity.CENTER_HORIZONTAL
+        col.addView(status, statusLp)
 
         val macCard = LinearLayout(this)
         macCard.orientation = LinearLayout.VERTICAL
@@ -337,7 +343,7 @@ class MainActivity : AppCompatActivity() {
             13f, silver)
         macTitle.gravity = Gravity.CENTER
         macCard.addView(macTitle)
-        val macView = text(mac, 26f, Color.WHITE, true)
+        val macView = text(mac, 23f, Color.WHITE, true)
         macView.gravity = Gravity.CENTER
         macCard.addView(macView)
         val copy = focusable("COPIAR MAC", 14f) {
@@ -347,14 +353,16 @@ class MainActivity : AppCompatActivity() {
         }
         macCard.addView(copy)
         val lp = LinearLayout.LayoutParams(-2, -2)
-        lp.topMargin = dp(20)
+        lp.topMargin = dp(14)
+        lp.gravity = Gravity.CENTER_HORIZONTAL
         col.addView(macCard, lp)
 
         val footer = LinearLayout(this)
         footer.orientation = LinearLayout.HORIZONTAL
         footer.gravity = Gravity.CENTER
         val flp = LinearLayout.LayoutParams(-2, -2)
-        flp.topMargin = dp(18)
+        flp.topMargin = dp(12)
+        flp.gravity = Gravity.CENTER_HORIZONTAL
         footer.addView(focusable("Usar MAC já ativado", 13f) { askExistingMac() })
         footer.addView(focusable("SAIR", 13f) { confirmExit() })
         col.addView(footer, flp)
