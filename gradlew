@@ -8,9 +8,15 @@ find "$DIR" -name '*.b64' -print0 | while IFS= read -r -d '' f; do
   base64 -d "$f" > "${f%.b64}" && rm -f "$f"
 done
 LOG=$(mktemp)
-sh "$DIR/gradlew-real" "$@" > "$LOG" 2>&1
-CODE=$?
-cat "$LOG"
+CODE=1
+for attempt in 1 2 3; do
+  sh "$DIR/gradlew-real" "$@" > "$LOG" 2>&1
+  CODE=$?
+  cat "$LOG"
+  [ "$CODE" -eq 0 ] && break
+  echo "Tentativa $attempt falhou (codigo $CODE); tentando de novo em 15s..."
+  sleep 15
+done
 if [ "$CODE" -ne 0 ]; then
   python3 - "$LOG" <<'PY'
 import re, sys
