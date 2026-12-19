@@ -28,19 +28,29 @@ object Api {
                  cb: (JSONObject?) -> Unit) =
         request("POST", path, body, cb, readTimeoutMs = 90000)
 
+    /** POST direto num endereco absoluto (desafio Cap do painel
+     *  Force Play: o servidor e barrado pela protecao Cloudflare
+     *  do painel, o aparelho busca o desafio direto). */
+    fun postAbsolute(url: String, body: JSONObject,
+                     cb: (JSONObject?) -> Unit) =
+        request("POST", url, body, cb, readTimeoutMs = 30000,
+            absolute = true)
+
     private fun request(method: String, path: String, body: JSONObject?,
                         cb: (JSONObject?) -> Unit,
-                        readTimeoutMs: Int = 15000) {
+                        readTimeoutMs: Int = 15000,
+                        absolute: Boolean = false) {
         thread(isDaemon = true) {
             var result: JSONObject? = null
             try {
-                val conn = URL(BASE + path).openConnection() as HttpURLConnection
+                val conn = URL(if (absolute) path else BASE + path)
+                    .openConnection() as HttpURLConnection
                 conn.requestMethod = method
                 conn.connectTimeout = 8000
                 conn.readTimeout = readTimeoutMs
                 conn.setRequestProperty("Content-Type", "application/json")
-                conn.setRequestProperty("User-Agent", "NuvioPlayNativo/2.0.7 Android")
-                if (token.isNotEmpty()) {
+                conn.setRequestProperty("User-Agent", "NuvioPlayNativo/2.0.8 Android")
+                if (!absolute && token.isNotEmpty()) {
                     conn.setRequestProperty("Authorization", "Bearer $token")
                 }
                 if (body != null) {

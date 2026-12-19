@@ -477,12 +477,30 @@ class MainActivity : AppCompatActivity() {
                     val challenge = result.optJSONObject("capChallenge")
                     val panel = result.optString("panel")
                         .ifBlank { "forceplay" }
-                    thread(isDaemon = true) {
-                        val solution = challenge?.let { solveCap(it) }
-                        runOnUiThread {
-                            if (solution == null) cb(result)
-                            else attempt(JSONObject().put(panel, solution))
+                    val capPanelUrl = result.optString("capPanelUrl")
+                    fun solveAndRetry(ch: JSONObject?) {
+                        thread(isDaemon = true) {
+                            val solution = ch?.let { solveCap(it) }
+                            runOnUiThread {
+                                if (solution == null) cb(result)
+                                else attempt(
+                                    JSONObject().put(panel, solution))
+                            }
                         }
+                    }
+                    if (challenge != null) {
+                        solveAndRetry(challenge)
+                    } else if (capPanelUrl.isNotBlank()) {
+                        // Servidor barrado pela protecao do painel:
+                        // o aparelho busca o desafio direto nele.
+                        Api.postAbsolute(
+                            capPanelUrl.trimEnd('/') +
+                                "/api/cap/challenge",
+                            JSONObject()) { direct ->
+                            solveAndRetry(direct)
+                        }
+                    } else {
+                        runOnUiThread { cb(result) }
                     }
                 } else {
                     runOnUiThread { cb(result) }
