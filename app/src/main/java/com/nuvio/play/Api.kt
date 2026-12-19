@@ -49,7 +49,7 @@ object Api {
                 conn.connectTimeout = 8000
                 conn.readTimeout = readTimeoutMs
                 conn.setRequestProperty("Content-Type", "application/json")
-                conn.setRequestProperty("User-Agent", "NuvioPlayNativo/2.0.8 Android")
+                conn.setRequestProperty("User-Agent", "NuvioPlayNativo/2.0.9 Android")
                 if (!absolute && token.isNotEmpty()) {
                     conn.setRequestProperty("Authorization", "Bearer $token")
                 }
