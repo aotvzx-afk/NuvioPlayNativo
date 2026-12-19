@@ -11,6 +11,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -38,6 +39,27 @@ class SiteActivity : AppCompatActivity() {
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
     private var fileCallback: ValueCallback<Array<Uri>>? = null
+    // Area do dono/revendedor no celular: em pe automatico;
+    // cliente sempre horizontal travado (dono, 2026-12-19).
+    private var panelPortrait = false
+
+    inner class OrientationBridge {
+        @JavascriptInterface
+        fun setPortrait(portrait: Boolean) {
+            runOnUiThread {
+                // So celular gira: TV/box (lado menor grande)
+                // continua horizontal sempre.
+                val smallerDp = resources.configuration
+                    .smallestScreenWidthDp
+                panelPortrait = portrait && smallerDp in 1..599
+                requestedOrientation = if (panelPortrait) {
+                    ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                }
+            }
+        }
+    }
 
     private fun deviceMac(): String {
         val prefs = getSharedPreferences("nuvio", MODE_PRIVATE)
@@ -85,7 +107,7 @@ class SiteActivity : AppCompatActivity() {
         settings.displayZoomControls = false
         settings.textZoom = 100
         settings.userAgentString =
-            settings.userAgentString + " NuvioPlayAPK/2.0.14"
+            settings.userAgentString + " NuvioPlayAPK/2.0.15"
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance()
             .setAcceptThirdPartyCookies(web, true)
@@ -196,6 +218,7 @@ class SiteActivity : AppCompatActivity() {
                 }
             })
 
+        web.addJavascriptInterface(OrientationBridge(), "NuvioOrientation")
         if (savedInstanceState == null) {
             web.loadUrl(
                 "https://nuvio-play.aotvzx.workers.dev/" +
@@ -250,7 +273,11 @@ class SiteActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        requestedOrientation = if (panelPortrait) {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        }
         web.onResume()
     }
 
