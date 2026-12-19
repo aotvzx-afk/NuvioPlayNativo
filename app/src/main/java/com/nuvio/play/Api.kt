@@ -33,7 +33,7 @@ object Api {
                 conn.connectTimeout = 8000
                 conn.readTimeout = 15000
                 conn.setRequestProperty("Content-Type", "application/json")
-                conn.setRequestProperty("User-Agent", "NuvioPlayNativo/2.0.1 Android")
+                conn.setRequestProperty("User-Agent", "NuvioPlayNativo/2.0.2 Android")
                 if (token.isNotEmpty()) {
                     conn.setRequestProperty("Authorization", "Bearer $token")
                 }
@@ -108,7 +108,8 @@ fun parseCategories(json: JSONObject?): List<Category> {
         val o = arr.optJSONObject(i) ?: continue
         val name = o.optString("name")
         if (name.isBlank()) continue
-        out.add(Category(o.optString("id"), name, o.optInt("count")))
+        out.add(Category(o.optString("id"), name,
+            o.optInt("total").takeIf { it > 0 } ?: o.optInt("count")))
     }
     return out
 }

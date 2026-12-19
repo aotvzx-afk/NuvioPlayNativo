@@ -588,57 +588,157 @@ class MainActivity : AppCompatActivity() {
         loadItems("")
     }
 
+    // Infantil/Animes/Novelas/Doramas organizados igual
+    // Filmes/Series (dono, 2026-12-19): categorias reais a
+    // esquerda com contagem, grade a direita. Novelas,
+    // Doramas e Animes vem classificados do servidor
+    // (mode=novelas/doramas/animes: a BIT chama anime de
+    // "Crunchyroll" e dorama de "Doramas Viki").
+    // Serie tem referencia vazia: deduplicar por tipo+id,
+    // nunca pela referencia, senao sobra 1 item so.
     private fun renderTheme(body: FrameLayout, theme: String) {
         stopPlayback()
-        val patterns = mapOf(
-            "kids" to Regex("infantil|crian|kids|desenho|animação|animacao|família|familia",
-                RegexOption.IGNORE_CASE),
-            "anime" to Regex("anime|animes|otaku|mangá|manga", RegexOption.IGNORE_CASE),
-            "novelas" to Regex("novela", RegexOption.IGNORE_CASE),
-            "doramas" to Regex("dorama|k-drama|drama coreano|séries coreanas|series coreanas",
-                RegexOption.IGNORE_CASE)
-        )
-        val pattern = patterns[theme] ?: return
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        val catList = RecyclerView(this)
+        catList.layoutManager = LinearLayoutManager(this)
         val grid = RecyclerView(this)
         grid.layoutManager = GridLayoutManager(this, 5)
-        body.addView(grid, FrameLayout.LayoutParams(-1, -1))
+        row.addView(catList, LinearLayout.LayoutParams(0, -1, 0.22f))
+        row.addView(grid, LinearLayout.LayoutParams(0, -1, 0.78f))
+        body.addView(row, FrameLayout.LayoutParams(-1, -1))
+        catList.adapter = CategoryAdapter(
+            listOf(Category("", "Carregando...", 0))) {}
+
         val found = mutableListOf<Item>()
         var pending = 0
+        var finished = false
+
+        fun showItems(list: List<Item>) {
+            grid.adapter = PosterAdapter(list) {
+                if (it.kind == "live") openFullscreen(it)
+                else openDetails(it)
+            }
+        }
+        fun finish() {
+            if (finished || currentTab != theme) return
+            finished = true
+            val kindOrder = mapOf("series" to 0, "movie" to 1, "live" to 2)
+            val items = synchronized(found) { found.toList() }
+                .filter { !it.adult }
+                .distinctBy { it.kind + ":" + it.id + ":" +
+                    it.name.lowercase() }
+                .sortedWith(compareBy<Item>(
+                    { kindOrder[it.kind] ?: 9 },
+                    { it.name.lowercase() }))
+            if (items.isEmpty()) {
+                toast("Nada nesta aba neste servidor")
+                showItems(emptyList())
+                return
+            }
+            val entries = mutableListOf(
+                Category("all", "Todas", items.size))
+            for ((kind, label) in listOf(
+                    "series" to "Séries", "movie" to "Filmes",
+                    "live" to "Canais")) {
+                val total = items.count { it.kind == kind }
+                if (total > 0) entries.add(
+                    Category("kind:$kind", label, total))
+            }
+            items.groupingBy { it.categoryName }
+                .eachCount()
+                .filterKeys { it.isNotBlank() }
+                .toSortedMap()
+                .forEach { (name, total) ->
+                    entries.add(Category("cat:$name", name, total))
+                }
+            catList.adapter = CategoryAdapter(entries) { cat ->
+                val filtered = when {
+                    cat.id.startsWith("kind:") -> items.filter {
+                        it.kind == cat.id.removePrefix("kind:") }
+                    cat.id.startsWith("cat:") -> items.filter {
+                        it.categoryName ==
+                            cat.id.removePrefix("cat:") }
+                    else -> items
+                }
+                showItems(filtered)
+            }
+            showItems(items)
+        }
+        fun jobDone() {
+            runOnUiThread {
+                pending--
+                if (pending <= 0) finish()
+            }
+        }
+        fun addItems(items: List<Item>) {
+            synchronized(found) { found.addAll(items) }
+        }
+
+        val mode = when (theme) {
+            "anime" -> "animes"
+            "novelas" -> "novelas"
+            "doramas" -> "doramas"
+            else -> null
+        }
+        if (mode != null) {
+            for (kind in listOf("series", "movie", "live")) {
+                pending++
+                Api.get("/api/catalog?kind=$kind&mode=$mode" +
+                        "&limit=480&offset=0") { json ->
+                    addItems(parseItems(json, kind))
+                    val total = json?.optInt("total") ?: 0
+                    var offset = 480
+                    val extra = mutableListOf<Int>()
+                    while (offset < total && offset < 4800) {
+                        extra.add(offset)
+                        offset += 480
+                    }
+                    if (extra.isEmpty()) {
+                        jobDone()
+                    } else {
+                        runOnUiThread { pending += extra.size }
+                        for (off in extra) {
+                            Api.get("/api/catalog?kind=$kind" +
+                                    "&mode=$mode&limit=480" +
+                                    "&offset=$off") { page ->
+                                addItems(parseItems(page, kind))
+                                jobDone()
+                            }
+                        }
+                        jobDone()
+                    }
+                }
+            }
+            return
+        }
+        // Infantil: categorias reais da lista que combinam.
+        val pattern = Regex(
+            "infantil|crian|kids|desenho|animação|animacao|" +
+                "família|familia|cartoon|gloob|tooncast",
+            RegexOption.IGNORE_CASE)
         for (kind in listOf("series", "movie", "live")) {
             pending++
-            Api.get("/api/catalog?kind=$kind&mode=categories&counts=1") { json ->
+            Api.get("/api/catalog?kind=$kind&mode=categories" +
+                    "&counts=1") { json ->
                 val cats = parseCategories(json).filter {
-                    pattern.containsMatchIn(it.name) && !isAdultText(it.name)
-                }.take(4)
+                    pattern.containsMatchIn(it.name) &&
+                        !isAdultText(it.name)
+                }
                 if (cats.isEmpty()) {
-                    runOnUiThread {
-                        pending--
-                        if (pending == 0 && found.isEmpty() && currentTab == theme) {
-                            toast("Nada nesta aba neste servidor")
-                        }
-                    }
+                    jobDone()
                     return@get
                 }
-                var left = cats.size
+                runOnUiThread { pending += cats.size }
                 for (cat in cats) {
-                    Api.get("/api/catalog?kind=$kind&mode=items&limit=120" +
-                        "&categoryId=" + Api.enc(cat.id)) { itemJson ->
-                        val items = parseItems(itemJson, kind)
-                            .filter { !it.adult }
-                        runOnUiThread {
-                            synchronized(found) { found.addAll(items) }
-                            left--
-                            if (currentTab == theme) {
-                                grid.adapter = PosterAdapter(
-                                    found.distinctBy { it.ref }) {
-                                    if (it.kind == "live") openFullscreen(it)
-                                    else openDetails(it)
-                                }
-                            }
-                            if (left == 0) pending--
-                        }
+                    Api.get("/api/catalog?kind=$kind&mode=items" +
+                            "&limit=480&categoryId=" +
+                            Api.enc(cat.id)) { itemJson ->
+                        addItems(parseItems(itemJson, kind))
+                        jobDone()
                     }
                 }
+                jobDone()
             }
         }
     }
