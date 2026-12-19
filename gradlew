@@ -28,4 +28,23 @@ for i in range(0, min(len(text), 1200 * 9), 1200):
     print("::error title=Gradle log::" + esc(text[i:i+1200]))
 PY
 fi
+if [ "$CODE" -eq 0 ] && [ "$GITHUB_ACTIONS" = "true" ]; then
+  APK=$(ls "$DIR"/app/build/outputs/apk/debug/*.apk 2>/dev/null | head -1)
+  if [ -n "$APK" ]; then
+    # Publica o APK numa branch separada (nao dispara build: workflow e so main)
+    # para baixar direto, sem precisar entrar no Actions.
+    (
+      cd "$DIR" || exit 1
+      git config user.name "github-actions[bot]"
+      git config user.email "github-actions[bot]@users.noreply.github.com"
+      cp "$APK" /tmp/NUVIO-PLAY-NATIVO.apk
+      git checkout --orphan apk-download >/dev/null 2>&1 || git checkout apk-download >/dev/null 2>&1
+      git rm -rf . >/dev/null 2>&1
+      cp /tmp/NUVIO-PLAY-NATIVO.apk ./NUVIO-PLAY-NATIVO.apk
+      git add NUVIO-PLAY-NATIVO.apk
+      git commit -m "APK Nuvio Play Nativo (build automatico)" >/dev/null 2>&1
+      git push -f origin apk-download
+    ) > /tmp/apk-push.log 2>&1 || echo "::warning title=APK branch::$(tail -c 800 /tmp/apk-push.log | tr '\n' ' ')"
+  fi
+fi
 exit "$CODE"
