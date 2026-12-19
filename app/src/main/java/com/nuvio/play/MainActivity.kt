@@ -466,6 +466,22 @@ class MainActivity : AppCompatActivity() {
      *  Se o painel pedir a verificacao Cap, resolve a prova
      *  aqui no aparelho e tenta uma vez de novo. */
     private fun startTrial(cb: (JSONObject?) -> Unit) {
+        // Prazo duro da tela: nunca fica em "Carregando..." sem
+        // fim (bug 2026-12-19: verificacao Cap lenta no aparelho
+        // segurava a tela por minutos sem erro nem entrada).
+        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun finish(result: JSONObject?) {
+            if (finished.compareAndSet(false, true)) {
+                runOnUiThread { cb(result) }
+            }
+        }
+        handler.postDelayed({
+            finish(JSONObject().put("ok", false).put("message",
+                "Demorou demais para gerar o teste e eu parei de " +
+                "esperar. Confira a internet e toque em TESTE " +
+                "GRÁTIS de novo."))
+        }, 75_000)
+        var blockedTries = 0
         fun attempt(caps: JSONObject?) {
             val body = JSONObject()
                 .put("mac", mac)
@@ -482,7 +498,13 @@ class MainActivity : AppCompatActivity() {
                         thread(isDaemon = true) {
                             val solution = ch?.let { solveCap(it) }
                             runOnUiThread {
-                                if (solution == null) cb(result)
+                                if (solution == null) finish(
+                                    JSONObject().put("ok", false)
+                                        .put("message",
+                                            "A verificação de login do " +
+                                            "painel demorou demais neste " +
+                                            "aparelho. Toque em TESTE " +
+                                            "GRÁTIS de novo."))
                                 else attempt(
                                     JSONObject().put(panel, solution))
                             }
@@ -497,13 +519,20 @@ class MainActivity : AppCompatActivity() {
                             capPanelUrl.trimEnd('/') +
                                 "/api/cap/challenge",
                             JSONObject()) { direct ->
-                            solveAndRetry(direct)
+                            if (direct == null && blockedTries < 3) {
+                                // Protecao do painel intermitente:
+                                // tenta de novo pelo servidor, que
+                                // as vezes recebe o desafio.
+                                blockedTries++
+                                handler.postDelayed(
+                                    { attempt(null) }, 2000)
+                            } else solveAndRetry(direct)
                         }
                     } else {
-                        runOnUiThread { cb(result) }
+                        finish(result)
                     }
                 } else {
-                    runOnUiThread { cb(result) }
+                    finish(result)
                 }
             }
         }
@@ -557,19 +586,58 @@ class MainActivity : AppCompatActivity() {
                         capPrng(token + i + "d", targetLen))
                 }
             }
-            val solutions = JSONArray()
-            val digest = MessageDigest.getInstance("SHA-256")
-            for ((salt, target) in items) {
-                var nonce = 0
-                while (true) {
-                    val hash = digest.digest(
-                        (salt + nonce).toByteArray(Charsets.UTF_8))
-                    val hex = hash.joinToString("") {
-                        "%02x".format(it)
+            // Paralelo e sem formatar hex a cada hash: o jeito
+            // antigo (80 provas em fila, hex completo por nonce)
+            // levava minutos no celular e parecia travado no
+            // "Carregando..." (bug Force Play 2026-12-19).
+            // Prazo duro de 50s: estourar vira erro claro.
+            val deadline = System.currentTimeMillis() + 50_000
+            val threads = minOf(8, maxOf(2,
+                Runtime.getRuntime().availableProcessors()))
+            val pool = Executors.newFixedThreadPool(threads)
+            val futures = items.map { (salt, target) ->
+                pool.submit<Int> {
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    val saltBytes = salt.toByteArray(Charsets.UTF_8)
+                    val want = IntArray(target.length) {
+                        Character.digit(target[it], 16)
                     }
-                    if (hex.startsWith(target)) break
-                    nonce++
+                    if (want.any { it < 0 }) return@submit -1
+                    var nonce = 0
+                    while (nonce < 8_000_000) {
+                        if (nonce % 4096 == 0 &&
+                            System.currentTimeMillis() > deadline) {
+                            return@submit -1
+                        }
+                        digest.reset()
+                        digest.update(saltBytes)
+                        val hash = digest.digest(
+                            nonce.toString()
+                                .toByteArray(Charsets.UTF_8))
+                        var ok = true
+                        for (i in want.indices) {
+                            val byte = hash[i / 2].toInt() and 0xFF
+                            val nibble = if (i % 2 == 0) {
+                                byte ushr 4
+                            } else byte and 0x0F
+                            if (nibble != want[i]) { ok = false; break }
+                        }
+                        if (ok) return@submit nonce
+                        nonce++
+                    }
+                    -1
                 }
+            }
+            val nonces = try {
+                futures.map {
+                    it.get(55, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+            if (nonces.any { it < 0 }) return null
+            val solutions = JSONArray()
+            for (nonce in nonces) {
                 if (format2) {
                     solutions.put(JSONObject().put("nonce", nonce))
                 } else {

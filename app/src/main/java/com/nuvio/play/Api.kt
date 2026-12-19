@@ -26,14 +26,14 @@ object Api {
     /** Gerar o teste pode demorar (painel + catalogo): espera mais. */
     fun postLong(path: String, body: JSONObject,
                  cb: (JSONObject?) -> Unit) =
-        request("POST", path, body, cb, readTimeoutMs = 90000)
+        request("POST", path, body, cb, readTimeoutMs = 60000)
 
     /** POST direto num endereco absoluto (desafio Cap do painel
      *  Force Play: o servidor e barrado pela protecao Cloudflare
      *  do painel, o aparelho busca o desafio direto). */
     fun postAbsolute(url: String, body: JSONObject,
                      cb: (JSONObject?) -> Unit) =
-        request("POST", url, body, cb, readTimeoutMs = 30000,
+        request("POST", url, body, cb, readTimeoutMs = 15000,
             absolute = true)
 
     private fun request(method: String, path: String, body: JSONObject?,
@@ -49,7 +49,7 @@ object Api {
                 conn.connectTimeout = 8000
                 conn.readTimeout = readTimeoutMs
                 conn.setRequestProperty("Content-Type", "application/json")
-                conn.setRequestProperty("User-Agent", "NuvioPlayNativo/2.0.9 Android")
+                conn.setRequestProperty("User-Agent", "NuvioPlayNativo/2.0.10 Android")
                 if (!absolute && token.isNotEmpty()) {
                     conn.setRequestProperty("Authorization", "Bearer $token")
                 }
