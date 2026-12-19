@@ -1,7 +1,5 @@
 package com.nuvio.play
 
-import android.animation.ObjectAnimator
-import android.animation.ValueAnimator
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -18,6 +16,7 @@ import android.text.InputType
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.TextureView
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -44,19 +43,23 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.ui.PlayerView
+import androidx.media3.common.text.CueGroup
+import androidx.media3.common.VideoSize
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.SubtitleView
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
-import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
-import kotlin.concurrent.thread
+import android.util.LruCache
+import java.lang.ref.WeakReference
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Nuvio Play NATIVO (sem WebView).
@@ -64,8 +67,8 @@ import kotlin.concurrent.thread
  * esquerda + lista no meio + previa 16:9 a direita, ampliar sem
  * recarregar (mesmo player), motor Media3 com .ts direto e
  * anti-travamento que reconecta no mesmo canal/servidor.
- * Ativacao pelo MAC ou TESTE GRATIS de 4 horas (Force Play,
- * gerado no servidor), no mesmo servidor do Nuvio Play atual.
+ * Ativacao somente pelo MAC, no mesmo servidor do
+ * Nuvio Play atual.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -95,7 +98,13 @@ class MainActivity : AppCompatActivity() {
     private var adultUnlocked = false
 
     private var player: ExoPlayer? = null
-    private var playerView: PlayerView? = null
+    // Superficie TextureView dentro de AspectRatioFrameLayout
+    // (FIT): SurfaceView colapsava ao mover previa->tela cheia
+    // e o filme virava faixa vertical no centro (foto 19/12).
+    private var playerView: AspectRatioFrameLayout? = null
+    private var textureView: TextureView? = null
+    private var subtitleView: SubtitleView? = null
+    private var lastVideoAspect = 16f / 9f
     private var previewHolder: FrameLayout? = null
     private var previewName: TextView? = null
     private var fullscreenHolder: FrameLayout? = null
@@ -111,10 +120,14 @@ class MainActivity : AppCompatActivity() {
     private var vodCenterBtn: TextView? = null
     private var vodCenterFlashUntil = 0L
     private var vodSubsBtn: TextView? = null
+    private var vodFavBtn: TextView? = null
+    private var vodBackBtn: TextView? = null
+    private var vodChromeVisible = false
+    private var vodHideRunnable: Runnable? = null
     private var vodScrubbing = false
+    private var entryGeneration = 0
     private var expiryBanner: TextView? = null
     private var expiryLoopRunning = false
-    private val entryAnimators = mutableListOf<ObjectAnimator>()
 
     private var currentItem: Item? = null
     private var channelQueue: List<Item> = emptyList()
@@ -130,8 +143,23 @@ class MainActivity : AppCompatActivity() {
     private var bufferingSeconds = 0
     private var wantPlay = false
 
-    private val imageCache = ConcurrentHashMap<String, Bitmap>()
-    private val imagePool = Executors.newFixedThreadPool(4)
+    // Cache LRU de capas limitado por memoria (KB) + pool
+    // maior com fila limitada: grade cheia nao trava a tela
+    // nem estoura memoria com capa original gigante.
+    private val imageCache = object : LruCache<String, Bitmap>(
+        minOf(24 * 1024,
+            (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt()
+                .coerceAtLeast(4 * 1024))) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            maxOf(1, value.byteCount / 1024)
+    }
+    private val imagePool = ThreadPoolExecutor(
+        6, 8, 60, TimeUnit.SECONDS, LinkedBlockingQueue(320),
+        ThreadPoolExecutor.DiscardOldestPolicy())
+    private val imageInflight =
+        ConcurrentHashMap<String,
+            MutableList<WeakReference<ImageView>>>()
+    private val imageFailures = ConcurrentHashMap<String, Long>()
 
     // ---------- utilidades de tela ----------
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -242,67 +270,23 @@ class MainActivity : AppCompatActivity() {
         if (pos > 5000) prefs().edit().putLong("pos_" + item.ref.hashCode(), pos).apply()
     }
 
-    private fun stopEntryCinema() {
-        entryAnimators.forEach { it.cancel() }
-        entryAnimators.clear()
-    }
-
-    /** Fundo cinema animado leve da entrada: figuras mexendo
-     *  so com translate/rotate/alpha, sem video pesado. */
-    private fun entryCinemaBackground(): FrameLayout {
-        stopEntryCinema()
-        val bg = FrameLayout(this)
-        bg.isClickable = false
-        bg.isFocusable = false
-        fun shape(label: String, size: Float, color: Int,
-                  left: Int, top: Int, alpha: Float,
-                  dy: Float, rot: Float, dur: Long) {
-            val v = text(label, size, color, true)
-            v.alpha = alpha
-            val lp = FrameLayout.LayoutParams(-2, -2)
-            lp.leftMargin = dp(left); lp.topMargin = dp(top)
-            bg.addView(v, lp)
-            val move = ObjectAnimator.ofFloat(
-                v, "translationY", -dy, dy)
-            move.duration = dur
-            move.repeatMode = ValueAnimator.REVERSE
-            move.repeatCount = ValueAnimator.INFINITE
-            move.start(); entryAnimators.add(move)
-            val spin = ObjectAnimator.ofFloat(
-                v, "rotation", -rot, rot)
-            spin.duration = dur + 700
-            spin.repeatMode = ValueAnimator.REVERSE
-            spin.repeatCount = ValueAnimator.INFINITE
-            spin.start(); entryAnimators.add(spin)
-        }
-        // Fitas de filme atravessando a tela.
-        shape("▦ ▦ ▦ ▦ ▦ ▦ ▦ ▦ ▦ ▦", 30f, cyan, -20, 36,
-            0.20f, 10f, 3f, 4200)
-        shape("▦ ▦ ▦ ▦ ▦ ▦ ▦ ▦ ▦ ▦", 30f, cyan, -10, 560,
-            0.16f, 12f, -3f, 5200)
-        shape("▶", 72f, cyan, 70, 210, 0.42f, 22f, 7f, 2800)
-        shape("★", 48f, Color.parseColor("#FDE047"), 760, 150,
-            0.45f, 18f, 10f, 3300)
-        shape("🎟", 54f, Color.WHITE, 790, 400, 0.34f, 16f, -8f, 3600)
-        shape("🍿", 58f, Color.WHITE, 90, 430, 0.36f, 15f, 6f, 2600)
-        shape("🎬", 62f, Color.WHITE, 640, 330, 0.34f, 14f, -6f, 3100)
-        shape("●", 16f, cyan, 300, 520, 0.7f, 34f, 0f, 3000)
-        shape("●", 12f, cyan, 520, 560, 0.6f, 42f, 0f, 3800)
-        shape("●", 14f, cyan, 700, 500, 0.65f, 30f, 0f, 3400)
-        return bg
-    }
-
-    // ---------- entrada (ENTRAR pelo MAC + TESTE GRATIS) ----------
+    // ---------- entrada (somente ENTRAR pelo MAC) ----------
     private fun showEntry(autoTry: Boolean) {
         entered = false
+        val generation = ++entryGeneration
         expiryLoopRunning = false
         expiryBanner?.visibility = View.GONE
         stopPlayback()
         content.removeAllViews()
+        // Entrada normal, moderna e leve: fundo azul estatico
+        // (sem animacao de cinema), so ENTRAR/MAC/copiar/areas.
         val col = LinearLayout(this)
         col.orientation = LinearLayout.VERTICAL
         col.gravity = Gravity.CENTER_HORIZONTAL
         col.setPadding(dp(32), dp(24), dp(32), dp(24))
+        col.background = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(navy, navy2, Color.parseColor("#062A5E")))
 
         val logo = text("N PLAY", 54f, Color.WHITE, true)
         logo.gravity = Gravity.CENTER
@@ -315,69 +299,32 @@ class MainActivity : AppCompatActivity() {
         phrase.setPadding(0, dp(10), 0, dp(18))
         col.addView(phrase)
 
-        val status = text("Carregando...", 15f, silver)
+        val status = text(
+            if (autoTry) "Carregando..."
+            else "Envie este MAC para ativar", 15f, silver)
         status.gravity = Gravity.CENTER
+        status.setPadding(0, dp(12), 0, 0)
 
         val enter = text("ENTRAR", 30f, Color.WHITE, true)
         enter.gravity = Gravity.CENTER
         enter.isFocusable = true
         enter.isClickable = true
-        enter.setPadding(dp(40), dp(10), dp(40), dp(10))
+        enter.setPadding(dp(56), dp(12), dp(56), dp(12))
+        enter.background = bg(Color.parseColor("#005FC4"), 14, cyan)
         enter.setOnFocusChangeListener { v, has ->
-            (v as TextView).setTextColor(if (has) cyan else Color.WHITE)
+            v.background = if (has) {
+                bg(Color.parseColor("#0E7FE0"), 14, Color.WHITE)
+            } else {
+                bg(Color.parseColor("#005FC4"), 14, cyan)
+            }
         }
         var canEnter = false
         var trying = false
-        var trialTrying = false
         lateinit var tryLogin: () -> Unit
         enter.setOnClickListener {
             if (canEnter) showCatalog("inicio") else tryLogin()
         }
-        // TESTE GRATIS ao lado do ENTRAR (dono, 2026-12-19):
-        // gera direto no Force Play pelo servidor e carrega o
-        // catalogo; sem o login Force salvo pelo dono, o
-        // servidor avisa em preparacao e nada e gerado.
-        val trial = focusable("TESTE GRÁTIS · 4 HORAS", 18f) {
-            if (!trialTrying && !entered) {
-                trialTrying = true
-                status.text = "Carregando..."
-                status.setTextColor(silver)
-                startTrial { result ->
-                    trialTrying = false
-                    if (entered) return@startTrial
-                    if (result != null && result.optBoolean("ok")) {
-                        Api.token = result.optString("token")
-                        serverLabel = result.optString("serverLabel")
-                        expiresText = result.optLong("expiresAt")
-                            .takeIf { it > 0 }?.toString() ?: ""
-                        toast(result.optString("message")
-                            .ifBlank { "Teste liberado!" })
-                        showCatalog("inicio")
-                    } else {
-                        status.text = result?.optString("message")
-                            ?.ifBlank { "Não consegui gerar o teste agora." }
-                            ?: "Sem conexão. Tente de novo."
-                        status.setTextColor(silver)
-                    }
-                }
-            }
-        }
-        trial.background = bg(Color.parseColor("#005FC4"), 10, cyan)
-        trial.setTextColor(Color.WHITE)
-        trial.setOnFocusChangeListener { v, has ->
-            v.background = if (has) {
-                bg(Color.parseColor("#0E3A6E"), 10, cyan)
-            } else {
-                bg(Color.parseColor("#005FC4"), 10, cyan)
-            }
-            (v as TextView).setTextColor(Color.WHITE)
-        }
-        val actions = LinearLayout(this)
-        actions.orientation = LinearLayout.HORIZONTAL
-        actions.gravity = Gravity.CENTER
-        actions.addView(enter)
-        actions.addView(trial)
-        col.addView(actions)
+        col.addView(enter)
         col.addView(status)
 
         val macCard = LinearLayout(this)
@@ -412,8 +359,6 @@ class MainActivity : AppCompatActivity() {
         footer.addView(focusable("SAIR", 13f) { confirmExit() })
         col.addView(footer, flp)
 
-        content.addView(entryCinemaBackground(),
-            FrameLayout.LayoutParams(-1, -1))
         val scroll = ScrollView(this)
         scroll.setBackgroundColor(Color.TRANSPARENT)
         scroll.addView(col)
@@ -421,234 +366,61 @@ class MainActivity : AppCompatActivity() {
         enter.requestFocus()
 
         tryLogin = {
-            if (!entered && !canEnter && !trying && !trialTrying) {
+            if (!entered && generation == entryGeneration &&
+                !canEnter && !trying) {
                 trying = true
                 status.text = "Carregando..."
-                Api.post("/api/login-mac", JSONObject().put("mac", mac)) { result ->
-            runOnUiThread {
-                trying = false
-                if (entered) return@runOnUiThread
-                if (result != null && result.optBoolean("ok")) {
-                    Api.token = result.optString("token")
-                    serverLabel = result.optString("serverLabel")
-                    clientName = result.optString("clientName")
-                    expiresText = result.optString("listExpiresAt")
-                        .ifBlank { result.optString("expiresAt") }
-                    canEnter = true
-                    status.text = "Servidor " + serverLabel +
-                        if (clientName.isNotBlank()) " · " + clientName else ""
-                    status.setTextColor(green)
-                    // Lista ativa entra sozinha, como no aplicativo atual.
-                    handler.postDelayed({
-                        if (!entered && canEnter && !trialTrying) {
+                Api.post("/api/login-mac",
+                    JSONObject().put("mac", mac)) { result ->
+                    runOnUiThread {
+                        trying = false
+                        if (entered ||
+                            generation != entryGeneration) {
+                            return@runOnUiThread
+                        }
+                        if (result != null &&
+                            result.optBoolean("ok")) {
+                            Api.token = result.optString("token")
+                            serverLabel =
+                                result.optString("serverLabel")
+                            clientName =
+                                result.optString("clientName")
+                            expiresText =
+                                result.optString("listExpiresAt")
+                                    .ifBlank {
+                                        result.optString("expiresAt")
+                                    }
+                            canEnter = true
+                            status.text = "Servidor " + serverLabel +
+                                if (clientName.isNotBlank()) {
+                                    " · " + clientName
+                                } else ""
+                            status.setTextColor(green)
+                            // Lista ativa entra na hora, sem
+                            // espera desnecessaria na entrada.
                             showCatalog("inicio")
-                        }
-                    }, 1500)
-                } else {
-                    status.text = result?.optString("message")
-                        ?.ifBlank { "Este aparelho ainda não foi ativado. Envie o MAC que aparece na tela para ativar." }
-                        ?: "Sem conexão. Confira a internet e aperte ENTRAR."
-                    // Se ativar com o aplicativo aberto, entra sozinho sem fechar.
-                    if (!trialTrying) {
-                        handler.postDelayed({ tryLogin() }, 5000)
-                    }
-                }
-            }
-                }
-            }
-        }
-        if (!autoTry) {
-            status.text = "Envie este MAC para ativar"
-        } else tryLogin()
-    }
-
-    /** Gera o teste gratis no servidor (Force Play, 4 horas).
-     *  Se o painel pedir a verificacao Cap, resolve a prova
-     *  aqui no aparelho e tenta uma vez de novo. */
-    private fun startTrial(cb: (JSONObject?) -> Unit) {
-        // Prazo duro da tela: nunca fica em "Carregando..." sem
-        // fim (bug 2026-12-19: verificacao Cap lenta no aparelho
-        // segurava a tela por minutos sem erro nem entrada).
-        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
-        fun finish(result: JSONObject?) {
-            if (finished.compareAndSet(false, true)) {
-                runOnUiThread { cb(result) }
-            }
-        }
-        handler.postDelayed({
-            finish(JSONObject().put("ok", false).put("message",
-                "Demorou demais para gerar o teste e eu parei de " +
-                "esperar. Confira a internet e toque em TESTE " +
-                "GRÁTIS de novo."))
-        }, 75_000)
-        var blockedTries = 0
-        fun attempt(caps: JSONObject?) {
-            val body = JSONObject()
-                .put("mac", mac)
-                .put("deviceId", "nativo-" + mac)
-            if (caps != null) body.put("caps", caps)
-            Api.postLong("/api/trial", body) { result ->
-                if (result != null && result.optBoolean("needsCap") &&
-                    caps == null) {
-                    val challenge = result.optJSONObject("capChallenge")
-                    val panel = result.optString("panel")
-                        .ifBlank { "forceplay" }
-                    val capPanelUrl = result.optString("capPanelUrl")
-                    fun solveAndRetry(ch: JSONObject?) {
-                        thread(isDaemon = true) {
-                            val solution = ch?.let { solveCap(it) }
-                            runOnUiThread {
-                                if (solution == null) finish(
-                                    JSONObject().put("ok", false)
-                                        .put("message",
-                                            "A verificação de login do " +
-                                            "painel demorou demais neste " +
-                                            "aparelho. Toque em TESTE " +
-                                            "GRÁTIS de novo."))
-                                else attempt(
-                                    JSONObject().put(panel, solution))
-                            }
+                        } else {
+                            status.text = result
+                                ?.optString("message")
+                                ?.ifBlank {
+                                    "Este aparelho ainda não foi " +
+                                    "ativado. Envie o MAC que " +
+                                    "aparece na tela para ativar."
+                                }
+                                ?: "Sem conexão. Confira a " +
+                                    "internet e aperte ENTRAR."
+                            // Se ativar com o aplicativo aberto,
+                            // entra sozinho sem fechar.
+                            handler.postDelayed({
+                                if (generation ==
+                                    entryGeneration) tryLogin()
+                            }, 5000)
                         }
                     }
-                    if (challenge != null) {
-                        solveAndRetry(challenge)
-                    } else if (capPanelUrl.isNotBlank()) {
-                        // Servidor barrado pela protecao do painel:
-                        // o aparelho busca o desafio direto nele.
-                        Api.postAbsolute(
-                            capPanelUrl.trimEnd('/') +
-                                "/api/cap/challenge",
-                            JSONObject()) { direct ->
-                            if (direct == null && blockedTries < 3) {
-                                // Protecao do painel intermitente:
-                                // tenta de novo pelo servidor, que
-                                // as vezes recebe o desafio.
-                                blockedTries++
-                                handler.postDelayed(
-                                    { attempt(null) }, 2000)
-                            } else solveAndRetry(direct)
-                        }
-                    } else {
-                        finish(result)
-                    }
-                } else {
-                    finish(result)
                 }
             }
         }
-        attempt(null)
-    }
-
-    private fun capPrng(seed: String, length: Int): String {
-        var state = 2166136261L
-        for (ch in seed) {
-            state = state xor ch.code.toLong()
-            state = (state + ((state shl 1) + (state shl 4) +
-                (state shl 7) + (state shl 8) +
-                (state shl 24))) and 0xFFFFFFFFL
-        }
-        val out = StringBuilder()
-        while (out.length < length) {
-            state = (state xor ((state shl 13) and 0xFFFFFFFFL)) and
-                0xFFFFFFFFL
-            state = state xor (state shr 17)
-            state = (state xor ((state shl 5) and 0xFFFFFFFFL)) and
-                0xFFFFFFFFL
-            out.append("%08x".format(state))
-        }
-        return out.substring(0, length)
-    }
-
-    private fun solveCap(challenge: JSONObject): JSONObject? {
-        return try {
-            val token = challenge.optString("token")
-            if (token.isBlank()) return null
-            val items = mutableListOf<Pair<String, String>>()
-            val format2 = challenge.optInt("format") == 2 &&
-                challenge.has("challenges")
-            if (format2) {
-                val arr = challenge.optJSONArray("challenges")
-                    ?: return null
-                for (i in 0 until arr.length()) {
-                    val payload = arr.optJSONObject(i)
-                        ?.optJSONObject("payload") ?: return null
-                    items.add(payload.optString("salt") to
-                        payload.optString("target"))
-                }
-            } else {
-                val c = challenge.optJSONObject("challenge")
-                    ?: return null
-                val count = c.optInt("c")
-                val saltLen = c.optInt("s")
-                val targetLen = c.optInt("d")
-                for (i in 1..count) {
-                    items.add(capPrng(token + i, saltLen) to
-                        capPrng(token + i + "d", targetLen))
-                }
-            }
-            // Paralelo e sem formatar hex a cada hash: o jeito
-            // antigo (80 provas em fila, hex completo por nonce)
-            // levava minutos no celular e parecia travado no
-            // "Carregando..." (bug Force Play 2026-12-19).
-            // Prazo duro de 50s: estourar vira erro claro.
-            val deadline = System.currentTimeMillis() + 50_000
-            val threads = minOf(8, maxOf(2,
-                Runtime.getRuntime().availableProcessors()))
-            val pool = Executors.newFixedThreadPool(threads)
-            val futures = items.map { (salt, target) ->
-                pool.submit<Int> {
-                    val digest = MessageDigest.getInstance("SHA-256")
-                    val saltBytes = salt.toByteArray(Charsets.UTF_8)
-                    val want = IntArray(target.length) {
-                        Character.digit(target[it], 16)
-                    }
-                    if (want.any { it < 0 }) return@submit -1
-                    var nonce = 0
-                    while (nonce < 8_000_000) {
-                        if (nonce % 4096 == 0 &&
-                            System.currentTimeMillis() > deadline) {
-                            return@submit -1
-                        }
-                        digest.reset()
-                        digest.update(saltBytes)
-                        val hash = digest.digest(
-                            nonce.toString()
-                                .toByteArray(Charsets.UTF_8))
-                        var ok = true
-                        for (i in want.indices) {
-                            val byte = hash[i / 2].toInt() and 0xFF
-                            val nibble = if (i % 2 == 0) {
-                                byte ushr 4
-                            } else byte and 0x0F
-                            if (nibble != want[i]) { ok = false; break }
-                        }
-                        if (ok) return@submit nonce
-                        nonce++
-                    }
-                    -1
-                }
-            }
-            val nonces = try {
-                futures.map {
-                    it.get(55, java.util.concurrent.TimeUnit.SECONDS)
-                }
-            } finally {
-                pool.shutdownNow()
-            }
-            if (nonces.any { it < 0 }) return null
-            val solutions = JSONArray()
-            for (nonce in nonces) {
-                if (format2) {
-                    solutions.put(JSONObject().put("nonce", nonce))
-                } else {
-                    solutions.put(nonce)
-                }
-            }
-            JSONObject().put("token", token)
-                .put("solutions", solutions)
-        } catch (e: Exception) {
-            null
-        }
+        if (autoTry) tryLogin()
     }
 
     private fun askExistingMac() {
@@ -689,7 +461,6 @@ class MainActivity : AppCompatActivity() {
     )
 
     private fun showCatalog(tab: String) {
-        stopEntryCinema()
         entered = true
         startExpiryCountdown()
         currentTab = tab
@@ -749,7 +520,7 @@ class MainActivity : AppCompatActivity() {
         handler.postDelayed({
             val first = findFirstFocusable(body)
             first?.requestFocus()
-        }, 350)
+        }, 60)
     }
 
     private fun findFirstFocusable(v: View): View? {
@@ -762,6 +533,20 @@ class MainActivity : AppCompatActivity() {
             }
         }
         return null
+    }
+
+    /** Lista leve: sem animacao de item, tamanho fixo e
+     *  pre-busca de itens logo abaixo da tela. */
+    private fun fastList(rv: RecyclerView) {
+        rv.setHasFixedSize(true)
+        rv.itemAnimator = null
+        rv.setItemViewCacheSize(12)
+        rv.layoutManager?.setInitialPrefetchItemCount(12)
+    }
+
+    private fun prefetchCovers(items: List<Item>, width: Int,
+                               count: Int) {
+        items.take(count).forEach { prefetchImage(it.cover, width) }
     }
 
     private fun renderHome(body: FrameLayout) {
@@ -829,11 +614,14 @@ class MainActivity : AppCompatActivity() {
                 "você assistiu", 18f, Color.WHITE, true))
         val grid = RecyclerView(this)
         grid.layoutManager = GridLayoutManager(this, 5)
+        fastList(grid)
+        val adapter = PosterAdapter(emptyList()) { openDetails(it) }
+        grid.adapter = adapter
         col.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f))
         body.addView(col, FrameLayout.LayoutParams(-1, -1))
         val found = mutableListOf<Item>()
         var pending = 2
-        fun finish() {
+        fun publish(final: Boolean) {
             if (currentTab != "rec") return
             val historyNames = historyEntries()
                 .map { it.optString("name").lowercase() }
@@ -859,9 +647,24 @@ class MainActivity : AppCompatActivity() {
                 .sortedByDescending { score(it) }
                 .take(120)
             if (items.isEmpty()) {
-                toast("Nada para recomendar agora")
+                if (final) toast("Nada para recomendar agora")
+                return
             }
-            grid.adapter = PosterAdapter(items) { openDetails(it) }
+            // Primeira resposta ja mostra; a segunda so anexa
+            // os novos (sem roubar foco/rolagem de quem navega).
+            if (adapter.itemCount == 0) {
+                adapter.setItems(items)
+            } else {
+                val have = adapter.snapshot().map {
+                    it.kind + ":" + it.id + ":" +
+                        it.name.lowercase()
+                }.toSet()
+                adapter.appendItems(items.filter {
+                    (it.kind + ":" + it.id + ":" +
+                        it.name.lowercase()) !in have
+                }.take(maxOf(0, 120 - adapter.itemCount)))
+            }
+            prefetchCovers(items, 342, 20)
         }
         for (kind in listOf("movie", "series")) {
             Api.get("/api/catalog?kind=$kind&mode=items" +
@@ -871,7 +674,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 runOnUiThread {
                     pending--
-                    if (pending <= 0) finish()
+                    publish(pending <= 0)
                 }
             }
         }
@@ -884,8 +687,10 @@ class MainActivity : AppCompatActivity() {
 
         val catList = RecyclerView(this)
         catList.layoutManager = LinearLayoutManager(this)
+        fastList(catList)
         val chanList = RecyclerView(this)
         chanList.layoutManager = LinearLayoutManager(this)
+        fastList(chanList)
 
         val previewCol = LinearLayout(this)
         previewCol.orientation = LinearLayout.VERTICAL
@@ -903,7 +708,6 @@ class MainActivity : AppCompatActivity() {
         previewName!!.setPadding(dp(8), dp(8), dp(8), dp(4))
         val hint = text("Um toque: prévia · Dois toques: tela cheia", 12f, silver)
         hint.setPadding(dp(8), 0, dp(8), dp(8))
-        // Previa quadrada 16:9 pela largura da coluna.
         previewCol.addView(previewHolder,
             LinearLayout.LayoutParams(-1, dp(240)))
         previewCol.addView(previewName)
@@ -914,20 +718,24 @@ class MainActivity : AppCompatActivity() {
         row.addView(previewCol, LinearLayout.LayoutParams(0, -1, 0.42f))
         body.addView(row, FrameLayout.LayoutParams(-1, -1))
 
-        var allChannels: List<Item> = emptyList()
+        val allChannels = mutableListOf<Item>()
+        var showingAll = true
+        val chanAdapter = ChannelAdapter(emptyList(),
+            onFocus = { item -> previewChannel(item) },
+            onClick = { item ->
+                if (currentItem?.ref == item.ref && wantPlay) {
+                    openFullscreen(item)
+                } else previewChannel(item)
+            })
+        chanList.adapter = chanAdapter
+        fun visibleOf(list: List<Item>) =
+            list.filter { !it.adult || adultAllowed() }
         fun showChannels(list: List<Item>) {
-            val visible = list.filter { !it.adult || adultAllowed() }
+            val visible = visibleOf(list)
             channelQueue = visible
-            chanList.adapter = ChannelAdapter(visible,
-                onFocus = { item -> previewChannel(item) },
-                onClick = { item ->
-                    if (currentItem?.ref == item.ref && wantPlay) {
-                        openFullscreen(item)
-                    } else previewChannel(item)
-                })
+            chanAdapter.setItems(visible)
+            prefetchCovers(visible, 185, 16)
         }
-        chanList.adapter = ChannelAdapter(emptyList(), {}, {})
-        val loading = text("Carregando...", 16f, silver)
         previewName!!.text = "Carregando..."
 
         Api.get("/api/catalog?kind=live&mode=categories&counts=1") { catJson ->
@@ -938,32 +746,60 @@ class MainActivity : AppCompatActivity() {
                 val entries = listOf(Category("", "Todos", 0)) + cats
                 catList.adapter = CategoryAdapter(entries) { cat ->
                     if (cat.id.isBlank()) {
+                        showingAll = true
                         showChannels(allChannels)
                     } else {
+                        showingAll = false
                         previewName!!.text = "Carregando..."
                         Api.get("/api/catalog?kind=live&mode=items&limit=600" +
                             "&categoryId=" + Api.enc(cat.id)) { json ->
                             val items = parseItems(json, "live")
                             runOnUiThread {
-                                if (currentTab == "live") showChannels(items)
+                                if (currentTab == "live" &&
+                                    !showingAll) {
+                                    previewName!!.text =
+                                        "Toque num canal"
+                                    showChannels(items)
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        Api.get("/api/catalog?kind=live&mode=items&limit=600&offset=0") { json ->
-            val items = parseItems(json, "live")
-            runOnUiThread {
-                if (currentTab != "live") return@runOnUiThread
-                allChannels = items
-                previewName!!.text = "Toque num canal"
-                showChannels(items)
-                handler.postDelayed({
-                    chanList.getChildAt(0)?.requestFocus()
-                }, 200)
+        // Progressivo: primeira pagina mostra logo, a segunda
+        // anexa atras sem travar a abertura dos canais.
+        fun loadLivePage(offset: Int) {
+            Api.get("/api/catalog?kind=live&mode=items" +
+                "&limit=300&offset=$offset") { json ->
+                val items = parseItems(json, "live")
+                val total = json?.optInt("total") ?: 0
+                runOnUiThread {
+                    if (currentTab != "live") return@runOnUiThread
+                    val known = allChannels.map { it.ref }.toSet()
+                    val fresh = items.filter { it.ref !in known }
+                    allChannels.addAll(fresh)
+                    if (offset == 0) {
+                        previewName!!.text = "Toque num canal"
+                        if (showingAll) showChannels(allChannels)
+                        handler.postDelayed({
+                            chanList.getChildAt(0)?.requestFocus()
+                        }, 120)
+                    } else if (showingAll) {
+                        val visible = visibleOf(fresh)
+                        channelQueue = channelQueue + visible
+                        chanAdapter.appendItems(visible)
+                        prefetchCovers(visible, 185, 12)
+                    }
+                    val next = offset + items.size
+                    if (items.size >= 300 && next < 600 &&
+                        (total <= 0 || next < total)) {
+                        loadLivePage(next)
+                    }
+                }
             }
         }
+        loadLivePage(0)
     }
 
     // ---------- filmes / series ----------
@@ -973,32 +809,82 @@ class MainActivity : AppCompatActivity() {
         row.orientation = LinearLayout.HORIZONTAL
         val catList = RecyclerView(this)
         catList.layoutManager = LinearLayoutManager(this)
+        fastList(catList)
         val grid = RecyclerView(this)
-        grid.layoutManager = GridLayoutManager(this, 5)
+        val gridLayout = GridLayoutManager(this, 5)
+        grid.layoutManager = gridLayout
+        fastList(grid)
+        val adapter = PosterAdapter(emptyList()) { openDetails(it) }
+        grid.adapter = adapter
         row.addView(catList, LinearLayout.LayoutParams(0, -1, 0.22f))
         row.addView(grid, LinearLayout.LayoutParams(0, -1, 0.78f))
         body.addView(row, FrameLayout.LayoutParams(-1, -1))
 
-        fun loadItems(categoryId: String) {
-            val path = "/api/catalog?kind=$kind&mode=items&limit=300" +
+        // Primeira pagina pequena mostra logo; o resto anexa
+        // ao rolar (sem esperar o catalogo inteiro).
+        var generation = 0
+        var offset = 0
+        var loading = false
+        var exhausted = false
+        var categoryId = ""
+        fun loadPage() {
+            if (loading || exhausted) return
+            loading = true
+            val gen = generation
+            val at = offset
+            val path = "/api/catalog?kind=$kind&mode=items" +
+                "&limit=150&offset=$at" +
                 if (categoryId.isNotBlank())
                     "&categoryId=" + Api.enc(categoryId) else ""
             Api.get(path) { json ->
-                val items = parseItems(json, kind)
-                    .filter { !it.adult || adultAllowed() }
+                val raw = parseItems(json, kind)
+                val total = json?.optInt("total") ?: 0
+                val items = raw.filter {
+                    !it.adult || adultAllowed() }
                 runOnUiThread {
-                    if (currentTab != kind) return@runOnUiThread
-                    grid.adapter = PosterAdapter(items) { openDetails(it) }
+                    if (currentTab != kind || gen != generation) {
+                        return@runOnUiThread
+                    }
+                    loading = false
+                    offset = at + raw.size
+                    if (raw.size < 150 ||
+                        (total > 0 && offset >= total)) {
+                        exhausted = true
+                    }
+                    if (at == 0) adapter.setItems(items)
+                    else adapter.appendItems(items)
+                    prefetchCovers(items, 342, 20)
                 }
             }
         }
+        fun loadItems(catId: String) {
+            generation++
+            categoryId = catId
+            offset = 0
+            loading = false
+            exhausted = false
+            adapter.setItems(emptyList())
+            loadPage()
+        }
+        grid.addOnScrollListener(
+            object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(rv: RecyclerView,
+                                        dx: Int, dy: Int) {
+                    if (dy <= 0) return
+                    val last = gridLayout
+                        .findLastVisibleItemPosition()
+                    if (last >= adapter.itemCount - 25) loadPage()
+                }
+            })
         Api.get("/api/catalog?kind=$kind&mode=categories&counts=1") { json ->
             val cats = parseCategories(json)
                 .filter { adultAllowed() || !isAdultText(it.name) }
             runOnUiThread {
                 if (currentTab != kind) return@runOnUiThread
                 catList.adapter = CategoryAdapter(
-                    listOf(Category("", "Todos", 0)) + cats) { loadItems(it.id) }
+                    listOf(Category("", "Todos", 0)) + cats) {
+                    loadItems(it.id)
+                }
             }
         }
         loadItems("")
@@ -1018,77 +904,106 @@ class MainActivity : AppCompatActivity() {
         row.orientation = LinearLayout.HORIZONTAL
         val catList = RecyclerView(this)
         catList.layoutManager = LinearLayoutManager(this)
+        fastList(catList)
         val grid = RecyclerView(this)
         grid.layoutManager = GridLayoutManager(this, 5)
+        fastList(grid)
         row.addView(catList, LinearLayout.LayoutParams(0, -1, 0.22f))
         row.addView(grid, LinearLayout.LayoutParams(0, -1, 0.78f))
         body.addView(row, FrameLayout.LayoutParams(-1, -1))
-        catList.adapter = CategoryAdapter(
-            listOf(Category("", "Carregando...", 0))) {}
 
-        val found = mutableListOf<Item>()
+        // Catalogo progressivo: a primeira pagina ja aparece
+        // na grade; as seguintes anexam atras, sem esperar
+        // ate 4800 itens por tipo para mostrar qualquer coisa.
+        val allItems = mutableListOf<Item>()
+        val seen = mutableSetOf<String>()
+        var selected = "all"
         var pending = 0
         var finished = false
-
-        fun showItems(list: List<Item>) {
-            grid.adapter = PosterAdapter(list) {
-                if (it.kind == "live") openFullscreen(it)
-                else openDetails(it)
-            }
+        fun matches(item: Item): Boolean = when {
+            selected.startsWith("kind:") ->
+                item.kind == selected.removePrefix("kind:")
+            selected.startsWith("cat:") ->
+                item.categoryName == selected.removePrefix("cat:")
+            else -> true
         }
-        fun finish() {
-            if (finished || currentTab != theme) return
-            finished = true
-            val kindOrder = mapOf("series" to 0, "movie" to 1, "live" to 2)
-            val items = synchronized(found) { found.toList() }
-                .filter { !it.adult }
-                .distinctBy { it.kind + ":" + it.id + ":" +
-                    it.name.lowercase() }
-                .sortedWith(compareBy<Item>(
-                    { kindOrder[it.kind] ?: 9 },
-                    { it.name.lowercase() }))
-            if (items.isEmpty()) {
-                toast("Nada nesta aba neste servidor")
-                showItems(emptyList())
-                return
-            }
+        val gridAdapter = PosterAdapter(emptyList()) {
+            if (it.kind == "live") openFullscreen(it)
+            else openDetails(it)
+        }
+        grid.adapter = gridAdapter
+        val catAdapter = CategoryAdapter(
+            listOf(Category("", "Carregando...", 0))) { cat ->
+            selected = cat.id
+            gridAdapter.setItems(allItems.filter { matches(it) })
+            prefetchCovers(gridAdapter.snapshot(), 342, 20)
+        }
+        catList.adapter = catAdapter
+
+        fun refreshCategories(force: Boolean) {
+            if (allItems.isEmpty()) return
+            if (!force && catList.hasFocus()) return
             val entries = mutableListOf(
-                Category("all", "Todas", items.size))
+                Category("all", "Todas", allItems.size))
             for ((kind, label) in listOf(
                     "series" to "Séries", "movie" to "Filmes",
                     "live" to "Canais")) {
-                val total = items.count { it.kind == kind }
+                val total = allItems.count { it.kind == kind }
                 if (total > 0) entries.add(
                     Category("kind:$kind", label, total))
             }
-            items.groupingBy { it.categoryName }
+            allItems.groupingBy { it.categoryName }
                 .eachCount()
                 .filterKeys { it.isNotBlank() }
                 .toSortedMap()
                 .forEach { (name, total) ->
                     entries.add(Category("cat:$name", name, total))
                 }
-            catList.adapter = CategoryAdapter(entries) { cat ->
-                val filtered = when {
-                    cat.id.startsWith("kind:") -> items.filter {
-                        it.kind == cat.id.removePrefix("kind:") }
-                    cat.id.startsWith("cat:") -> items.filter {
-                        it.categoryName ==
-                            cat.id.removePrefix("cat:") }
-                    else -> items
-                }
-                showItems(filtered)
+            catAdapter.setItems(entries)
+        }
+        fun addPage(items: List<Item>) {
+            if (currentTab != theme) return
+            val fresh = items.filter { item ->
+                !item.adult && seen.add(
+                    item.kind + ":" + item.id + ":" +
+                        item.name.lowercase())
             }
-            showItems(items)
+            if (fresh.isEmpty()) return
+            val first = allItems.isEmpty()
+            allItems.addAll(fresh)
+            gridAdapter.appendItems(fresh.filter { matches(it) })
+            prefetchCovers(fresh, 342, 20)
+            if (first) refreshCategories(force = true)
+        }
+        fun finish() {
+            if (finished || currentTab != theme) return
+            finished = true
+            if (allItems.isEmpty()) {
+                toast("Nada nesta aba neste servidor")
+                catAdapter.setItems(emptyList())
+                return
+            }
+            refreshCategories(force = true)
+            // Ordem final igual a de antes, so se ninguem
+            // estiver navegando na grade agora.
+            if (!grid.hasFocus()) {
+                val kindOrder = mapOf(
+                    "series" to 0, "movie" to 1, "live" to 2)
+                val sorted = allItems.sortedWith(
+                    compareBy<Item>(
+                        { kindOrder[it.kind] ?: 9 },
+                        { it.name.lowercase() }))
+                allItems.clear()
+                allItems.addAll(sorted)
+                gridAdapter.setItems(
+                    allItems.filter { matches(it) })
+            }
         }
         fun jobDone() {
             runOnUiThread {
                 pending--
                 if (pending <= 0) finish()
             }
-        }
-        fun addItems(items: List<Item>) {
-            synchronized(found) { found.addAll(items) }
         }
 
         val mode = when (theme) {
@@ -1098,37 +1013,32 @@ class MainActivity : AppCompatActivity() {
             else -> null
         }
         if (mode != null) {
-            for (kind in listOf("series", "movie", "live")) {
-                pending++
+            // Paginas em fila por tipo (240, depois 480 ate
+            // 4800): mostra a primeira e anexa o resto.
+            fun fetchPage(kind: String, offset: Int, limit: Int) {
                 Api.get("/api/catalog?kind=$kind&mode=$mode" +
-                        "&limit=480&offset=0") { json ->
-                    addItems(parseItems(json, kind))
+                        "&limit=$limit&offset=$offset") { json ->
+                    val items = parseItems(json, kind)
                     val total = json?.optInt("total") ?: 0
-                    var offset = 480
-                    val extra = mutableListOf<Int>()
-                    while (offset < total && offset < 4800) {
-                        extra.add(offset)
-                        offset += 480
-                    }
-                    if (extra.isEmpty()) {
-                        jobDone()
+                    runOnUiThread { addPage(items) }
+                    val next = offset + items.size
+                    if (items.size >= limit && next < 4800 &&
+                        (total <= 0 || next < total) &&
+                        currentTab == theme) {
+                        fetchPage(kind, next, 480)
                     } else {
-                        runOnUiThread { pending += extra.size }
-                        for (off in extra) {
-                            Api.get("/api/catalog?kind=$kind" +
-                                    "&mode=$mode&limit=480" +
-                                    "&offset=$off") { page ->
-                                addItems(parseItems(page, kind))
-                                jobDone()
-                            }
-                        }
                         jobDone()
                     }
                 }
             }
+            for (kind in listOf("series", "movie", "live")) {
+                pending++
+                fetchPage(kind, 0, 240)
+            }
             return
         }
-        // Infantil: categorias reais da lista que combinam.
+        // Infantil: categorias reais da lista que combinam;
+        // cada categoria que chega ja entra na grade.
         val pattern = Regex(
             "infantil|crian|kids|desenho|animação|animacao|" +
                 "família|familia|cartoon|gloob|tooncast",
@@ -1150,7 +1060,8 @@ class MainActivity : AppCompatActivity() {
                     Api.get("/api/catalog?kind=$kind&mode=items" +
                             "&limit=480&categoryId=" +
                             Api.enc(cat.id)) { itemJson ->
-                        addItems(parseItems(itemJson, kind))
+                        val items = parseItems(itemJson, kind)
+                        runOnUiThread { addPage(items) }
                         jobDone()
                     }
                 }
@@ -1734,7 +1645,29 @@ class MainActivity : AppCompatActivity() {
             .setLoadControl(loadControl)
             .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
             .build()
+        p.setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT)
         p.addListener(object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                // Aspect real do video (ex.: 1920x800): reajusta
+                // a moldura FIT e forca novo layout, para a
+                // superficie nunca ficar colapsada numa faixa.
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    val ratio = if (videoSize.pixelWidthHeightRatio > 0) {
+                        videoSize.pixelWidthHeightRatio
+                    } else 1f
+                    lastVideoAspect =
+                        videoSize.width * ratio / videoSize.height
+                    handler.post {
+                        playerView?.setAspectRatio(lastVideoAspect)
+                        playerView?.requestLayout()
+                        textureView?.requestLayout()
+                        (playerView?.parent as? View)?.requestLayout()
+                    }
+                }
+            }
+            override fun onCues(cueGroup: CueGroup) {
+                subtitleView?.setCues(cueGroup.cues)
+            }
             override fun onPlayerError(error: PlaybackException) {
                 handler.post { tryNextCandidate("erro") }
             }
@@ -1762,25 +1695,65 @@ class MainActivity : AppCompatActivity() {
 
     private fun attachPlayerView(holder: FrameLayout) {
         val p = ensurePlayer()
-        var view = playerView
-        if (view == null) {
-            view = PlayerView(this)
-            view.useController = false
-            view.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-            playerView = view
-            installPlayerGestures(view)
+        var frame = playerView
+        if (frame == null) {
+            // TextureView (nao SurfaceView) dentro da moldura
+            // de aspecto FIT do Media3: mover previa->tela
+            // cheia nao colapsa a superficie (faixa vertical
+            // vermelha no centro, foto do dono 19/12).
+            frame = AspectRatioFrameLayout(this)
+            frame.setResizeMode(
+                AspectRatioFrameLayout.RESIZE_MODE_FIT)
+            frame.setAspectRatio(lastVideoAspect)
+            frame.setBackgroundColor(Color.BLACK)
+            val texture = TextureView(this)
+            texture.isClickable = false
+            texture.isFocusable = false
+            textureView = texture
+            frame.addView(texture, FrameLayout.LayoutParams(-1, -1))
+            playerView = frame
+            installPlayerGestures(frame)
         }
-        (view.parent as? ViewGroup)?.removeView(view)
-        view.player = p
-        holder.addView(view, FrameLayout.LayoutParams(-1, -1))
+        frame.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT)
+        frame.setAspectRatio(lastVideoAspect)
+        (frame.parent as? ViewGroup)?.removeView(frame)
+        holder.addView(frame, FrameLayout.LayoutParams(
+            -1, -1, Gravity.CENTER))
+        val texture = textureView!!
+        p.setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+        p.setVideoTextureView(texture)
+        // Reanexar apos o layout do novo pai: garante superficie
+        // com tamanho real, sem esperar o proximo quadro.
+        holder.post {
+            if (textureView === texture &&
+                frame.parent === holder) {
+                p.setVideoTextureView(texture)
+                frame.setAspectRatio(lastVideoAspect)
+                frame.requestLayout()
+                texture.requestLayout()
+                holder.requestLayout()
+                frame.invalidate()
+            }
+        }
+        var subs = subtitleView
+        if (subs == null) {
+            subs = SubtitleView(this)
+            subs.isClickable = false
+            subs.isFocusable = false
+            subtitleView = subs
+        }
+        (subs.parent as? ViewGroup)?.removeView(subs)
+        holder.addView(subs, FrameLayout.LayoutParams(-1, -1))
         if (loadingView == null) {
             loadingView = text("Carregando...", 16f, silver)
             loadingView!!.gravity = Gravity.CENTER
+            loadingView!!.isClickable = false
+            loadingView!!.isFocusable = false
         }
         (loadingView!!.parent as? ViewGroup)?.removeView(loadingView)
         holder.addView(loadingView, FrameLayout.LayoutParams(-1, -1))
+        holder.requestLayout()
     }
-
 
     // ---------- gestos do dedo (celular/tablet) ----------
     // Previa: dois toques ampliam sem recarregar.
@@ -1798,15 +1771,25 @@ class MainActivity : AppCompatActivity() {
                     if (fullscreenHolder != null) {
                         val item = currentItem
                         if (item != null && item.kind != "live") {
-                            // Toque no meio do filme pausa/continua.
-                            val w = target.width.coerceAtLeast(1)
-                            val h = target.height.coerceAtLeast(1)
-                            if (e.x > w * 0.22f && e.x < w * 0.78f &&
-                                e.y > h * 0.18f && e.y < h * 0.82f) {
-                                toggleVodPlayPause()
+                            if (!vodChromeVisible) {
+                                // Controles escondidos: o
+                                // primeiro toque SO mostra,
+                                // nunca pausa o filme.
+                                showVodChrome()
                             } else {
-                                showFullscreenTitle()
-                                showVodControls()
+                                // Visivel: toque no meio
+                                // pausa/continua; fora do meio
+                                // mantem e reinicia o prazo.
+                                val w = target.width.coerceAtLeast(1)
+                                val h = target.height.coerceAtLeast(1)
+                                if (e.x > w * 0.22f &&
+                                    e.x < w * 0.78f &&
+                                    e.y > h * 0.18f &&
+                                    e.y < h * 0.82f) {
+                                    toggleVodPlayPause()
+                                } else {
+                                    showVodChrome()
+                                }
                             }
                         } else if (channelGridHolder != null) {
                             closeChannelGrid()
@@ -1822,9 +1805,9 @@ class MainActivity : AppCompatActivity() {
                         val item = currentItem
                         if (item != null && item.kind != "live") {
                             // Filme/serie: dois toques nao abrem
-                            // grade; mostram os controles.
-                            showFullscreenTitle()
-                            showVodControls()
+                            // grade nem pausam; mostram/mantem
+                            // os controles.
+                            showVodChrome()
                         } else {
                             closeChannelGrid()
                             zap(1)
@@ -1858,9 +1841,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showFullscreenTitle() {
+        if (isVodPlaying()) {
+            showVodChrome()
+            return
+        }
         fullscreenTitle?.visibility = View.VISIBLE
         handler.postDelayed(
-            { fullscreenTitle?.visibility = View.GONE }, 3000)
+            { fullscreenTitle?.visibility = View.GONE }, 3500)
     }
 
     /** Sai da tela cheia voltando para a previa/grade, sem
@@ -1877,9 +1864,14 @@ class MainActivity : AppCompatActivity() {
         holders.forEach { root.removeView(it) }
         fullscreenHolder = null
         fullscreenTitle = null
+        vodHideRunnable?.let { handler.removeCallbacks(it) }
+        vodHideRunnable = null
+        vodChromeVisible = false
+        vodScrubbing = false
         vodControls = null; vodSeek = null
         vodTimeNow = null; vodTimeTotal = null
         vodPlayBtn = null; vodCenterBtn = null; vodSubsBtn = null
+        vodFavBtn = null; vodBackBtn = null
         content.visibility = View.VISIBLE
         val preview = previewHolder
         if (preview != null && preview.parent != null &&
@@ -2007,16 +1999,20 @@ class MainActivity : AppCompatActivity() {
         // ficava presa no meio mesmo depois do play.
         val paused = !p.playWhenReady
         vodPlayBtn?.text = if (paused) "▶" else "❚❚"
-        if (paused) {
-            vodCenterBtn?.animate()?.cancel()
-            vodCenterBtn?.alpha = 1f
-            vodCenterBtn?.scaleX = 1f
-            vodCenterBtn?.scaleY = 1f
-            vodCenterBtn?.text = "▶"
-            vodCenterBtn?.visibility = View.VISIBLE
-        } else if (System.currentTimeMillis() >=
-            vodCenterFlashUntil) {
-            vodCenterBtn?.visibility = View.GONE
+        // Pausado mantem TUDO na tela (titulo, Favoritar,
+        // Voltar, barra e centro), sem prazo para sumir.
+        if (paused && !vodChromeVisible) showVodChrome()
+        val center = vodCenterBtn
+        if (center != null &&
+            System.currentTimeMillis() >= vodCenterFlashUntil) {
+            center.animate().cancel()
+            center.alpha = 1f
+            center.scaleX = 1f
+            center.scaleY = 1f
+            center.text = if (paused) "▶" else "❚❚"
+            center.visibility =
+                if (vodChromeVisible || paused) View.VISIBLE
+                else View.GONE
         }
         val duration = p.duration
         vodTimeTotal?.text =
@@ -2031,18 +2027,56 @@ class MainActivity : AppCompatActivity() {
         updateVodSubtitleButton()
     }
 
-    private fun showVodControls() {
+    /** Mostra TUDO do filme/serie (titulo, Favoritar, Voltar,
+     *  -10s/+10s, play/pause, timeline, tempos, CC e centro) e,
+     *  tocando, agenda sumir tudo em ~3,5s. Pausado nao some.
+     *  Cada botao/toque/tecla chama isto e reinicia o prazo. */
+    private fun showVodChrome() {
         if (!isVodPlaying()) return
+        vodChromeVisible = true
+        fullscreenTitle?.visibility = View.VISIBLE
+        vodFavBtn?.visibility = View.VISIBLE
+        vodBackBtn?.visibility = View.VISIBLE
         vodControls?.visibility = View.VISIBLE
+        vodCenterBtn?.visibility = View.VISIBLE
         syncVodControls()
-        handler.postDelayed({
-            val p = player
-            // Pausado: controles e play ficam na tela.
-            if (p != null && p.isPlaying) {
-                vodControls?.visibility = View.GONE
-            }
-        }, 5000)
+        scheduleVodChromeHide()
     }
+
+    private fun scheduleVodChromeHide() {
+        vodHideRunnable?.let { handler.removeCallbacks(it) }
+        val p = player ?: return
+        if (!p.playWhenReady || vodScrubbing) return
+        val hide = Runnable { hideVodChrome() }
+        vodHideRunnable = hide
+        handler.postDelayed(hide, 3500)
+    }
+
+    private fun hideVodChrome() {
+        if (!isVodPlaying()) return
+        val p = player ?: return
+        // Pausado ou arrastando a timeline: nada some.
+        if (!p.playWhenReady || vodScrubbing) return
+        vodChromeVisible = false
+        fullscreenTitle?.visibility = View.GONE
+        vodFavBtn?.visibility = View.GONE
+        vodBackBtn?.visibility = View.GONE
+        vodControls?.visibility = View.GONE
+        vodCenterBtn?.animate()?.cancel()
+        vodCenterBtn?.alpha = 1f
+        vodCenterBtn?.visibility = View.GONE
+        // Foco sai dos botoes escondidos: o proximo OK/seta do
+        // controle so mostra os controles, sem clicar no escuro.
+        val focus = currentFocus
+        if (focus != null && focus !== fullscreenHolder &&
+            (isDescendant(focus, vodControls) ||
+             focus === vodFavBtn || focus === vodBackBtn ||
+             focus === vodCenterBtn)) {
+            fullscreenHolder?.requestFocus()
+        }
+    }
+
+    private fun showVodControls() = showVodChrome()
 
     private fun flashVodCenter(symbol: String) {
         val center = vodCenterBtn ?: return
@@ -2071,8 +2105,7 @@ class MainActivity : AppCompatActivity() {
             p.play()
             flashVodCenter("▶")
         }
-        showFullscreenTitle()
-        showVodControls()
+        showVodChrome()
         syncVodControls()
     }
 
@@ -2192,10 +2225,20 @@ class MainActivity : AppCompatActivity() {
                     if (p.duration > 0) {
                         vodTimeNow?.text = vodTimeText(
                             progress.toLong() * p.duration / 1000)
+                        // Controle remoto na timeline (sem
+                        // arrastar): busca na hora e mantem
+                        // os controles na tela.
+                        if (!vodScrubbing) {
+                            p.seekTo((progress.toLong() *
+                                p.duration / 1000).coerceIn(
+                                0L, maxOf(0L, p.duration - 1000)))
+                            scheduleVodChromeHide()
+                        }
                     }
                 }
                 override fun onStartTrackingTouch(bar2: SeekBar?) {
                     vodScrubbing = true
+                    showVodChrome()
                 }
                 override fun onStopTrackingTouch(bar2: SeekBar?) {
                     val p = player
@@ -2225,7 +2268,7 @@ class MainActivity : AppCompatActivity() {
         showVodControls()
     }
 
-    // ---------- aviso contagem do teste ----------
+    // ---------- aviso de vencimento da lista ----------
     // Ao entrar, horas para vencer contando: aparece 5s,
     // some e volta a cada 1 minuto (dono, 2026-12-19).
     private fun expiryAtMs(): Long {
@@ -2297,7 +2340,7 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 val totalSec = (remaining + 999) / 1000
-                banner.text = "Seu teste vence em %dh%02dm%02ds"
+                banner.text = "Sua lista vence em %dh%02dm%02ds"
                     .format(totalSec / 3600,
                         (totalSec % 3600) / 60, totalSec % 60)
                 banner.visibility = View.VISIBLE
@@ -2350,7 +2393,9 @@ class MainActivity : AppCompatActivity() {
             prefs().edit().putBoolean(key, now)
                 .putString(key + "_name", item.name).apply()
             toast(if (now) "Favoritado" else "Removido dos favoritos")
+            if (item.kind != "live") showVodChrome()
         }
+        vodFavBtn = if (item.kind != "live") fav else null
         val favParams = FrameLayout.LayoutParams(
             -2, -2, Gravity.BOTTOM or Gravity.START)
         if (item.kind != "live") favParams.bottomMargin = dp(76)
@@ -2358,18 +2403,44 @@ class MainActivity : AppCompatActivity() {
         // Voltar sempre visivel no dedo (filmes, series e
         // canais), alem do arrasto e do gesto do Android.
         val back = focusable("‹ Voltar", 14f) { exitFullscreen() }
+        vodBackBtn = if (item.kind != "live") back else null
         val backParams = FrameLayout.LayoutParams(
             -2, -2, Gravity.BOTTOM or Gravity.END)
         if (item.kind != "live") backParams.bottomMargin = dp(76)
         holder.addView(back, backParams)
         root.addView(holder, FrameLayout.LayoutParams(-1, -1))
-        if (item.kind != "live") buildVodControls(holder)
+        if (item.kind != "live") {
+            buildVodControls(holder)
+            // Nasce mostrando tudo; tocando, some em ~3,5s.
+            showVodChrome()
+        } else {
+            handler.postDelayed(
+                { fullscreenTitle?.visibility = View.GONE }, 3500)
+        }
         expiryBanner?.bringToFront()
         holder.requestFocus()
-        handler.postDelayed({ fullscreenTitle?.visibility = View.GONE }, 4000)
     }
 
+    /** Proxy primeiro, direto como reserva: medido no canal
+     *  F Play, o manifesto direto levou 2,4-10,5s e o proxy
+     *  0,87-0,94s; no filme/serie o direto recusa busca
+     *  (403 no range) e o proxy responde 206. Comecar pelo
+     *  direto prendia a abertura no watchdog de buffering. */
+    private fun orderCandidates(urls: List<String>): List<String> =
+        urls.distinct().sortedBy { url ->
+            when {
+                url.startsWith(Api.BASE) -> 0
+                url.contains(".ts") -> 1
+                else -> 2
+            }
+        }
+
     private fun playItem(item: Item) {
+        // Moldura nasce 16:9 (nunca colapsada); o tamanho real
+        // do video reajusta no onVideoSizeChanged.
+        lastVideoAspect = 16f / 9f
+        playerView?.setAspectRatio(lastVideoAspect)
+        playerView?.requestLayout()
         recordHistory(item)
         currentItem = item
         wantPlay = true
@@ -2381,22 +2452,43 @@ class MainActivity : AppCompatActivity() {
             toast("Sem lista neste item")
             return
         }
-        // Direto primeiro (.ts nativo, sem proxy e sem conteudo
-        // misto): toca assim que a URL direta chega, sem esperar
-        // a assinatura do proxy. O proxy entra depois so como
-        // reserva. A URL so vive em memoria, nunca guardada.
+        // Corrida com preferencia: proxy e direto sao pedidos
+        // ao mesmo tempo. Se o proxy chega, toca ele na hora.
+        // Se o direto chega antes, espera so uma graca curta
+        // (800ms) pelo proxy; sem proxy, toca o direto. Quem
+        // nao tocou vira reserva para erro/buffering. As URLs
+        // so vivem em memoria, nunca guardadas nem exibidas.
         val token = ++playToken
-        val cached = candidateCache[item.ref]
-        if (cached != null &&
-            System.currentTimeMillis() - cached.first < 300000 &&
-            cached.second.isNotEmpty()) {
-            candidates = cached.second
-            startCandidate(0)
-        }
+        var started = false
+        var directUrls: List<String> = emptyList()
+        var proxyUrl = ""
         var directDone = false
         var signDone = false
-        var started = candidates.isNotEmpty() &&
-            candidateCache[item.ref] != null
+
+        fun publishCandidates() {
+            val all = orderCandidates(
+                listOf(proxyUrl).filter { it.isNotBlank() } +
+                    directUrls)
+            if (all.isNotEmpty()) {
+                candidateCache[item.ref] =
+                    System.currentTimeMillis() to all
+            }
+            if (!started) {
+                candidates = all
+            } else {
+                // Ja tocando: so anexa reservas novas atras,
+                // sem trocar o candidato atual.
+                val current = candidates.getOrNull(candidateIndex)
+                val rest = all.filter { it != current }
+                candidates = listOfNotNull(current) + rest
+                candidateIndex = 0
+            }
+        }
+        fun startFirst() {
+            if (started || candidates.isEmpty()) return
+            started = true
+            startCandidate(0)
+        }
         fun maybeFail() {
             if (directDone && signDone && !started &&
                 token == playToken) {
@@ -2404,6 +2496,19 @@ class MainActivity : AppCompatActivity() {
                 toast("Canal não abriu neste servidor")
             }
         }
+
+        val cached = candidateCache[item.ref]
+        if (cached != null &&
+            System.currentTimeMillis() - cached.first < 300000 &&
+            cached.second.isNotEmpty()) {
+            // Zap repetido: cache ja ordenado proxy-primeiro,
+            // toca na hora; as respostas novas so renovam a
+            // reserva atras.
+            candidates = orderCandidates(cached.second)
+            started = true
+            startCandidate(0)
+        }
+
         Api.post("/api/stream-proxy/direct",
             JSONObject().put("ref", item.ref)) { direct ->
             val urls = mutableListOf<String>()
@@ -2414,25 +2519,27 @@ class MainActivity : AppCompatActivity() {
                     if (u.isNotBlank()) urls.add(u)
                 }
             }
-            // .ts primeiro no ao vivo: e o caminho que abre rapido.
-            val ordered = if (item.kind == "live") {
-                urls.sortedBy { if (it.contains(".ts")) 0 else 1 }
-            } else urls
             runOnUiThread {
-                if (token != playToken || currentItem?.ref != item.ref) {
+                if (token != playToken ||
+                    currentItem?.ref != item.ref) {
                     return@runOnUiThread
                 }
                 directDone = true
-                if (ordered.isNotEmpty()) {
-                    candidateCache[item.ref] =
-                        System.currentTimeMillis() to
-                        (ordered + candidates).distinct()
-                    if (!started) {
-                        candidates = ordered + candidates
-                        started = true
-                        startCandidate(0)
-                    } else if (candidates.isEmpty()) {
-                        candidates = ordered
+                directUrls = urls
+                publishCandidates()
+                if (!started) {
+                    if (proxyUrl.isNotBlank() || signDone) {
+                        startFirst()
+                    } else if (directUrls.isNotEmpty()) {
+                        // Graca curta pelo proxy (mais rapido
+                        // e com busca no VOD); estourar toca
+                        // o direto sem perder a reserva.
+                        handler.postDelayed({
+                            if (token == playToken && !started) {
+                                publishCandidates()
+                                startFirst()
+                            }
+                        }, 800)
                     }
                 }
                 maybeFail()
@@ -2442,21 +2549,20 @@ class MainActivity : AppCompatActivity() {
             JSONObject().put("ref", item.ref)) { signed ->
             val proxy = signed?.optString("url") ?: ""
             runOnUiThread {
-                if (token != playToken || currentItem?.ref != item.ref) {
+                if (token != playToken ||
+                    currentItem?.ref != item.ref) {
                     return@runOnUiThread
                 }
                 signDone = true
                 if (proxy.isNotBlank()) {
-                    val full = if (proxy.startsWith("http")) proxy
+                    proxyUrl = if (proxy.startsWith("http")) proxy
                                else Api.BASE + proxy
-                    if (full !in candidates) candidates = candidates + full
-                    candidateCache[item.ref] =
-                        System.currentTimeMillis() to candidates
-                    if (!started) {
-                        started = true
-                        startCandidate(0)
-                    }
                 }
+                publishCandidates()
+                // Proxy chegou: toca ele mesmo se o direto ja
+                // estava esperando a graca. Sem proxy, o
+                // direto toca ja, sem esperar mais nada.
+                if (!started) startFirst()
                 maybeFail()
             }
         }
@@ -2534,7 +2640,7 @@ class MainActivity : AppCompatActivity() {
                         ?: emptyList()
                     candidateCache[next.ref] =
                         System.currentTimeMillis() to
-                        (ordered + old).distinct()
+                        orderCandidates(ordered + old)
                 }
             }
             Api.post("/api/stream-proxy/sign",
@@ -2547,7 +2653,7 @@ class MainActivity : AppCompatActivity() {
                         ?: emptyList()
                     candidateCache[next.ref] =
                         System.currentTimeMillis() to
-                        (old + full).distinct()
+                        orderCandidates(old + full)
                 }
             }
         }
@@ -2575,7 +2681,7 @@ class MainActivity : AppCompatActivity() {
             when (p.playbackState) {
                 Player.STATE_BUFFERING -> {
                     bufferingSeconds++
-                    if (bufferingSeconds >= 6) {
+                    if (bufferingSeconds >= 4) {
                         bufferingSeconds = 0
                         tryNextCandidate("buffer")
                     }
@@ -2740,8 +2846,17 @@ class MainActivity : AppCompatActivity() {
             }
             KeyEvent.KEYCODE_DPAD_UP -> {
                 if (inFullscreen && isVodPlaying()) {
-                    showVodControls()
-                    vodPlayBtn?.requestFocus()
+                    // Escondido ou visivel: mostra/mantem, sem
+                    // pausar. Da barra, sobe p/ Favoritar/Voltar;
+                    // de fora, leva o foco aos botoes.
+                    val wasVisible = vodChromeVisible
+                    showVodChrome()
+                    if (wasVisible &&
+                        isDescendant(currentFocus, vodControls)) {
+                        vodBackBtn?.requestFocus()
+                    } else {
+                        vodPlayBtn?.requestFocus()
+                    }
                     return true
                 }
                 if (inFullscreen) { zap(1); return true }
@@ -2771,8 +2886,13 @@ class MainActivity : AppCompatActivity() {
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> {
                 if (inFullscreen && isVodPlaying()) {
-                    showVodControls()
-                    vodSeek?.requestFocus()
+                    showVodChrome()
+                    if (currentFocus === vodFavBtn ||
+                        currentFocus === vodBackBtn) {
+                        vodPlayBtn?.requestFocus()
+                    } else {
+                        vodSeek?.requestFocus()
+                    }
                     return true
                 }
                 if (inFullscreen) { zap(-1); return true }
@@ -2796,10 +2916,24 @@ class MainActivity : AppCompatActivity() {
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
                 val focus = currentFocus
                 if (inFullscreen && isVodPlaying() &&
-                    !isDescendant(focus, vodControls)) {
+                    !vodChromeVisible) {
+                    // Escondido: seta so mostra, nao busca.
+                    showVodChrome()
+                    vodPlayBtn?.requestFocus()
+                    return true
+                }
+                if (inFullscreen && isVodPlaying() &&
+                    !isDescendant(focus, vodControls) &&
+                    focus !== vodFavBtn && focus !== vodBackBtn &&
+                    focus !== vodCenterBtn) {
                     seekVodBy(if (keyCode ==
                         KeyEvent.KEYCODE_DPAD_RIGHT) 10000 else -10000)
                     return true
+                }
+                if (inFullscreen && isVodPlaying()) {
+                    // Andando entre botoes/timeline: mantem
+                    // visivel e reinicia o prazo de sumir.
+                    scheduleVodChromeHide()
                 }
                 val row = when {
                     isDescendant(focus, tabBar) -> tabBar
@@ -2819,10 +2953,22 @@ class MainActivity : AppCompatActivity() {
             }
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
                 if (inFullscreen && isVodPlaying() &&
+                    !vodChromeVisible) {
+                    // Escondido: OK so mostra, nunca pausa.
+                    showVodChrome()
+                    vodPlayBtn?.requestFocus()
+                    return true
+                }
+                if (inFullscreen && isVodPlaying() &&
                     !isDescendant(currentFocus, vodControls) &&
-                    currentFocus !== vodCenterBtn) {
+                    currentFocus !== vodCenterBtn &&
+                    currentFocus !== vodFavBtn &&
+                    currentFocus !== vodBackBtn) {
                     toggleVodPlayPause()
                     return true
+                }
+                if (inFullscreen && isVodPlaying()) {
+                    scheduleVodChromeHide()
                 }
                 if (inFullscreen && !isVodPlaying()) {
                     fullscreenTitle?.visibility = View.VISIBLE
@@ -2836,36 +2982,151 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ---------- imagens com cache (capas/logos) ----------
-    fun loadImage(url: String, view: ImageView) {
-        if (url.isBlank()) { view.setImageDrawable(null); return }
-        imageCache[url]?.let { view.setImageBitmap(it); return }
-        view.tag = url
+    // Capas TMDB vem grandes (original/w500+): baixar a
+    // miniatura w342 (grade) ou w185 (logo), decodificar
+    // reduzido, cache LRU, sem repetir pedido em voo e sem
+    // capa velha na celula reciclada (grade vazia/errada).
+    private fun thumbUrl(url: String, width: Int): String {
+        if (!url.contains("image.tmdb.org/t/p/")) return url
+        return url.replace(
+            Regex("image\\.tmdb\\.org/t/p/(original|w\\d+|h\\d+)/"),
+            "image.tmdb.org/t/p/w$width/")
+    }
+
+    fun loadImage(url: String, view: ImageView, width: Int = 342) {
+        if (url.isBlank()) {
+            view.tag = null
+            view.setImageDrawable(null)
+            view.background = bg(navy2, 6)
+            return
+        }
+        val key = thumbUrl(url, width)
+        view.tag = key
+        imageCache.get(key)?.let {
+            view.setImageBitmap(it)
+            return
+        }
+        // Placeholder imediato: nunca sobra a capa do item
+        // anterior na celula reciclada enquanto baixa.
+        view.setImageDrawable(null)
+        view.background = bg(navy2, 6)
+        fetchImage(key, url, width, view)
+    }
+
+    private fun prefetchImage(url: String, width: Int) {
+        if (url.isBlank()) return
+        val key = thumbUrl(url, width)
+        if (imageCache.get(key) != null) return
+        fetchImage(key, url, width, null)
+    }
+
+    private fun fetchImage(key: String, original: String,
+                           width: Int, view: ImageView?) {
+        val failedAt = imageFailures[key] ?: 0L
+        if (System.currentTimeMillis() - failedAt < 20000) return
+        val now = System.currentTimeMillis()
+        val existing = imageInflight[key]
+        if (existing != null && now - existing.first < 25000) {
+            if (view != null) {
+                synchronized(existing.second) {
+                    existing.second.add(WeakReference(view))
+                }
+            }
+            return
+        }
+        val waiters = mutableListOf<WeakReference<ImageView>>()
+        if (view != null) waiters.add(WeakReference(view))
+        imageInflight[key] = now to waiters
         imagePool.execute {
-            try {
-                val conn = URL(url).openConnection() as HttpURLConnection
-                conn.connectTimeout = 6000
-                conn.readTimeout = 8000
-                conn.setRequestProperty("User-Agent", "NuvioPlayNativo/2.0")
-                conn.inputStream.use { input ->
-                    val bmp = BitmapFactory.decodeStream(input)
-                    if (bmp != null) {
-                        if (imageCache.size > 240) imageCache.clear()
-                        imageCache[url] = bmp
-                        runOnUiThread {
-                            if (view.tag == url) view.setImageBitmap(bmp)
+            // Miniatura primeiro; se falhar, uma reserva com
+            // a URL original (retry leve, sem loop).
+            val bmp = downloadBitmap(key, width)
+                ?: if (key != original) {
+                    downloadBitmap(original, width)
+                } else null
+            val done = imageInflight.remove(key)
+            if (bmp != null) {
+                imageCache.put(key, bmp)
+                imageFailures.remove(key)
+                val targets = done?.second ?: waiters
+                runOnUiThread {
+                    synchronized(targets) {
+                        for (ref in targets) {
+                            val target = ref.get() ?: continue
+                            if (target.tag == key) {
+                                target.setImageBitmap(bmp)
+                            }
                         }
                     }
                 }
+            } else {
+                imageFailures[key] = System.currentTimeMillis()
+            }
+        }
+    }
+
+    private fun downloadBitmap(url: String,
+                               targetWidth: Int): Bitmap? {
+        return try {
+            val conn = URL(url).openConnection() as HttpURLConnection
+            conn.connectTimeout = 5000
+            conn.readTimeout = 7000
+            conn.setRequestProperty("User-Agent",
+                "NuvioPlayNativo/2.0.11 Android")
+            conn.setRequestProperty("Accept-Encoding", "gzip")
+            if (conn.responseCode !in 200..299) {
                 conn.disconnect()
-            } catch (e: Exception) { /* capa quebrada: fica o fundo */ }
+                return null
+            }
+            val raw = if (conn.contentEncoding
+                    ?.contains("gzip", true) == true) {
+                java.util.zip.GZIPInputStream(conn.inputStream)
+            } else conn.inputStream
+            val bytes = raw.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(16384)
+                var total = 0
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    if (total > 3 * 1024 * 1024) break
+                    out.write(buffer, 0, read)
+                }
+                out.toByteArray()
+            }
+            conn.disconnect()
+            if (bytes.isEmpty()) return null
+            // Decodifica reduzido perto do tamanho da celula:
+            // capa original nao ocupa memoria nem trava a grade.
+            val bounds = BitmapFactory.Options()
+            bounds.inJustDecodeBounds = true
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= targetWidth &&
+                sample < 16) {
+                sample *= 2
+            }
+            val options = BitmapFactory.Options()
+            options.inSampleSize = sample
+            BitmapFactory.decodeByteArray(
+                bytes, 0, bytes.size, options)
+        } catch (e: Exception) {
+            null
         }
     }
 
     // ---------- adaptadores ----------
     inner class CategoryAdapter(
-        private val items: List<Category>,
+        initial: List<Category>,
         private val onClick: (Category) -> Unit
     ) : RecyclerView.Adapter<CategoryAdapter.Holder>() {
+        private val items = initial.toMutableList()
+        fun setItems(list: List<Category>) {
+            items.clear()
+            items.addAll(list)
+            notifyDataSetChanged()
+        }
         inner class Holder(val view: TextView) : RecyclerView.ViewHolder(view)
         override fun onCreateViewHolder(parent: ViewGroup, type: Int): Holder {
             val t = text("", 15f, silver, true)
@@ -2891,12 +3152,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     inner class ChannelAdapter(
-        private val items: List<Item>,
+        initial: List<Item>,
         private val onFocus: (Item) -> Unit,
         private val onClick: (Item) -> Unit
     ) : RecyclerView.Adapter<ChannelAdapter.Holder>() {
+        private val items = initial.toMutableList()
+        fun snapshot(): List<Item> = items.toList()
+        fun setItems(list: List<Item>) {
+            items.clear()
+            items.addAll(list)
+            notifyDataSetChanged()
+        }
+        fun appendItems(list: List<Item>) {
+            if (list.isEmpty()) return
+            val at = items.size
+            items.addAll(list)
+            notifyItemRangeInserted(at, list.size)
+        }
         inner class Holder(val row: LinearLayout, val logo: ImageView,
-                           val label: TextView) : RecyclerView.ViewHolder(row)
+                           val label: TextView) :
+            RecyclerView.ViewHolder(row) {
+            var focusTimer: Runnable? = null
+        }
         override fun onCreateViewHolder(parent: ViewGroup, type: Int): Holder {
             val row = LinearLayout(this@MainActivity)
             row.orientation = LinearLayout.HORIZONTAL
@@ -2906,6 +3183,7 @@ class MainActivity : AppCompatActivity() {
             row.setPadding(dp(10), dp(8), dp(10), dp(8))
             row.layoutParams = RecyclerView.LayoutParams(-1, -2)
             val logo = ImageView(this@MainActivity)
+            logo.scaleType = ImageView.ScaleType.FIT_CENTER
             row.addView(logo, LinearLayout.LayoutParams(dp(52), dp(36)))
             val label = text("", 16f, Color.WHITE)
             label.setPadding(dp(10), 0, 0, 0)
@@ -2913,22 +3191,41 @@ class MainActivity : AppCompatActivity() {
             return Holder(row, logo, label)
         }
         override fun getItemCount() = items.size
+        override fun onViewRecycled(holder: Holder) {
+            holder.focusTimer?.let { handler.removeCallbacks(it) }
+            holder.focusTimer = null
+            holder.logo.tag = null
+            holder.logo.setImageDrawable(null)
+            super.onViewRecycled(holder)
+        }
         override fun onBindViewHolder(holder: Holder, position: Int) {
             val item = items[position]
             holder.label.text = "${position + 1}  ${item.name}"
             holder.row.background = bg(navy2, 8)
-            loadImage(item.cover, holder.logo)
-            var focusTimer: Runnable? = null
+            loadImage(item.cover, holder.logo, 185)
+            // Pre-busca leve dos logos seguintes.
+            if (position % 4 == 0) {
+                for (next in position + 1..
+                        minOf(position + 8, items.size - 1)) {
+                    prefetchImage(items[next].cover, 185)
+                }
+            }
+            holder.focusTimer?.let { handler.removeCallbacks(it) }
+            holder.focusTimer = null
             holder.row.setOnFocusChangeListener { v, has ->
                 v.background = if (has)
                     bg(Color.parseColor("#0E3A6E"), 8, cyan) else bg(navy2, 8)
                 if (has) {
                     // Previa ao focar, com respiro para nao abrir
                     // canal atras de canal ao segurar a seta.
-                    focusTimer = Runnable { onFocus(item) }
-                    handler.postDelayed(focusTimer!!, 450)
+                    val timer = Runnable { onFocus(item) }
+                    holder.focusTimer = timer
+                    handler.postDelayed(timer, 450)
                 } else {
-                    focusTimer?.let { handler.removeCallbacks(it) }
+                    holder.focusTimer?.let {
+                        handler.removeCallbacks(it)
+                    }
+                    holder.focusTimer = null
                 }
             }
             holder.row.setOnClickListener { onClick(item) }
@@ -2936,9 +3233,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     inner class PosterAdapter(
-        private val items: List<Item>,
+        initial: List<Item>,
         private val onClick: (Item) -> Unit
     ) : RecyclerView.Adapter<PosterAdapter.Holder>() {
+        private val items = initial.toMutableList()
+        fun snapshot(): List<Item> = items.toList()
+        fun setItems(list: List<Item>) {
+            items.clear()
+            items.addAll(list)
+            notifyDataSetChanged()
+        }
+        fun appendItems(list: List<Item>) {
+            if (list.isEmpty()) return
+            val at = items.size
+            items.addAll(list)
+            notifyItemRangeInserted(at, list.size)
+        }
         inner class Holder(val col: LinearLayout, val cover: ImageView,
                            val label: TextView) : RecyclerView.ViewHolder(col)
         override fun onCreateViewHolder(parent: ViewGroup, type: Int): Holder {
@@ -2959,11 +3269,23 @@ class MainActivity : AppCompatActivity() {
             return Holder(col, cover, label)
         }
         override fun getItemCount() = items.size
+        override fun onViewRecycled(holder: Holder) {
+            holder.cover.tag = null
+            holder.cover.setImageDrawable(null)
+            super.onViewRecycled(holder)
+        }
         override fun onBindViewHolder(holder: Holder, position: Int) {
             val item = items[position]
             holder.label.text = item.name
             holder.col.background = bg(navy, 8)
-            loadImage(item.cover, holder.cover)
+            loadImage(item.cover, holder.cover, 342)
+            // Pre-busca leve das capas visiveis/seguintes.
+            if (position % 5 == 0) {
+                for (next in position + 1..
+                        minOf(position + 10, items.size - 1)) {
+                    prefetchImage(items[next].cover, 342)
+                }
+            }
             holder.col.setOnFocusChangeListener { v, has ->
                 v.background = if (has)
                     bg(Color.parseColor("#0E3A6E"), 8, cyan) else bg(navy, 8)

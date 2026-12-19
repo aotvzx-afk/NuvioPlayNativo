@@ -6,7 +6,9 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import kotlin.concurrent.thread
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.zip.GZIPInputStream
 
 /**
  * Cliente da API ja existente do Nuvio Play (Cloudflare).
@@ -19,53 +21,77 @@ object Api {
     const val BASE = "https://nuvio-play.aotvzx.workers.dev"
     @Volatile var token: String = ""
 
-    fun get(path: String, cb: (JSONObject?) -> Unit) = request("GET", path, null, cb)
+    // Pool fixo em vez de uma thread nova por pedido: as
+    // paginas do catalogo progressivo nao disputam a tela.
+    private val pool = Executors.newFixedThreadPool(6)
+
+    // Cache curto de leitura do catalogo (45s, por token):
+    // voltar numa aba nao espera a rede de novo. Trocar de
+    // servidor troca o token e o cache nao mistura listas.
+    private val getCache =
+        ConcurrentHashMap<String, Pair<Long, JSONObject>>()
+
+    fun get(path: String, cb: (JSONObject?) -> Unit) {
+        if (path.startsWith("/api/catalog")) {
+            val hit = getCache[token + "|" + path]
+            if (hit != null &&
+                System.currentTimeMillis() - hit.first < 45000) {
+                // Mesmo contrato de thread da rede: callback
+                // fora da tela, quem chama volta com runOnUiThread.
+                pool.execute { cb(hit.second) }
+                return
+            }
+        }
+        request("GET", path, null, cb)
+    }
+
     fun post(path: String, body: JSONObject, cb: (JSONObject?) -> Unit) =
         request("POST", path, body, cb)
 
-    /** Gerar o teste pode demorar (painel + catalogo): espera mais. */
-    fun postLong(path: String, body: JSONObject,
-                 cb: (JSONObject?) -> Unit) =
-        request("POST", path, body, cb, readTimeoutMs = 60000)
-
-    /** POST direto num endereco absoluto (desafio Cap do painel
-     *  Force Play: o servidor e barrado pela protecao Cloudflare
-     *  do painel, o aparelho busca o desafio direto). */
-    fun postAbsolute(url: String, body: JSONObject,
-                     cb: (JSONObject?) -> Unit) =
-        request("POST", url, body, cb, readTimeoutMs = 15000,
-            absolute = true)
-
     private fun request(method: String, path: String, body: JSONObject?,
-                        cb: (JSONObject?) -> Unit,
-                        readTimeoutMs: Int = 15000,
-                        absolute: Boolean = false) {
-        thread(isDaemon = true) {
+                        cb: (JSONObject?) -> Unit) {
+        pool.execute {
             var result: JSONObject? = null
             try {
-                val conn = URL(if (absolute) path else BASE + path)
+                val conn = URL(BASE + path)
                     .openConnection() as HttpURLConnection
                 conn.requestMethod = method
-                conn.connectTimeout = 8000
-                conn.readTimeout = readTimeoutMs
+                conn.connectTimeout = 6000
+                conn.readTimeout = 12000
                 conn.setRequestProperty("Content-Type", "application/json")
-                conn.setRequestProperty("User-Agent", "NuvioPlayNativo/2.0.10 Android")
-                if (!absolute && token.isNotEmpty()) {
+                conn.setRequestProperty("Accept-Encoding", "gzip")
+                conn.setRequestProperty("User-Agent",
+                    "NuvioPlayNativo/2.0.11 Android")
+                if (token.isNotEmpty()) {
                     conn.setRequestProperty("Authorization", "Bearer $token")
                 }
                 if (body != null) {
                     conn.doOutput = true
-                    conn.outputStream.use { it.write(body.toString().toByteArray()) }
+                    conn.outputStream.use {
+                        it.write(body.toString().toByteArray())
+                    }
                 }
-                val stream = if (conn.responseCode in 200..299) conn.inputStream
-                             else conn.errorStream
-                if (stream != null) {
-                    val text = BufferedReader(InputStreamReader(stream)).readText()
+                val raw = if (conn.responseCode in 200..299) {
+                    conn.inputStream
+                } else conn.errorStream
+                if (raw != null) {
+                    val stream = if (conn.contentEncoding
+                            ?.contains("gzip", true) == true) {
+                        GZIPInputStream(raw)
+                    } else raw
+                    val text = BufferedReader(
+                        InputStreamReader(stream)).readText()
                     if (text.isNotBlank()) result = JSONObject(text)
                 }
                 conn.disconnect()
             } catch (e: Exception) {
                 result = null
+            }
+            if (method == "GET" && result != null &&
+                path.startsWith("/api/catalog")) {
+                if (getCache.size > 80) getCache.clear()
+                getCache[token + "|" + path] =
+                    System.currentTimeMillis() to result
             }
             cb(result)
         }

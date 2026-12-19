@@ -11,8 +11,8 @@ android {
         applicationId "com.nuvio.play"
         minSdk 24
         targetSdk 35
-        versionCode 210
-        versionName "2.0.10-nativo"
+        versionCode 211
+        versionName "2.0.11-nativo"
     }
 
     buildTypes {
