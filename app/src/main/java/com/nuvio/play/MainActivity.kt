@@ -237,9 +237,10 @@ class MainActivity : AppCompatActivity() {
             (v as TextView).setTextColor(if (has) cyan else Color.WHITE)
         }
         var canEnter = false
+        var trying = false
+        lateinit var tryLogin: () -> Unit
         enter.setOnClickListener {
-            if (canEnter) showCatalog("inicio")
-            else toast("Envie este MAC para ativar")
+            if (canEnter) showCatalog("inicio") else tryLogin()
         }
         col.addView(enter)
         col.addView(status)
@@ -279,12 +280,13 @@ class MainActivity : AppCompatActivity() {
         content.addView(scroll, FrameLayout.LayoutParams(-1, -1))
         enter.requestFocus()
 
-        if (!autoTry) {
-            status.text = "Envie este MAC para ativar"
-            return
-        }
-        Api.post("/api/login-mac", JSONObject().put("mac", mac)) { result ->
+        tryLogin = {
+            if (!entered && !canEnter && !trying) {
+                trying = true
+                status.text = "Carregando..."
+                Api.post("/api/login-mac", JSONObject().put("mac", mac)) { result ->
             runOnUiThread {
+                trying = false
                 if (entered) return@runOnUiThread
                 if (result != null && result.optBoolean("ok")) {
                     Api.token = result.optString("token")
@@ -302,11 +304,18 @@ class MainActivity : AppCompatActivity() {
                     }, 1500)
                 } else {
                     status.text = result?.optString("message")
-                        ?.ifBlank { "Envie este MAC para ativar" }
+                        ?.ifBlank { "Este aparelho ainda não foi ativado. Envie o MAC que aparece na tela para ativar." }
                         ?: "Sem conexão. Confira a internet e aperte ENTRAR."
+                    // Se ativar com o aplicativo aberto, entra sozinho sem fechar.
+                    handler.postDelayed({ tryLogin() }, 5000)
+                }
+            }
                 }
             }
         }
+        if (!autoTry) {
+            status.text = "Envie este MAC para ativar"
+        } else tryLogin()
     }
 
     private fun askExistingMac() {
