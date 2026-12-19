@@ -1,5 +1,7 @@
 package com.nuvio.play
 
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -104,14 +106,20 @@ class MainActivity : AppCompatActivity() {
     private var vodTimeTotal: TextView? = null
     private var vodPlayBtn: TextView? = null
     private var vodCenterBtn: TextView? = null
+    private var vodCenterFlashUntil = 0L
     private var vodSubsBtn: TextView? = null
     private var vodScrubbing = false
     private var expiryBanner: TextView? = null
     private var expiryLoopRunning = false
+    private val entryAnimators = mutableListOf<ObjectAnimator>()
 
     private var currentItem: Item? = null
     private var channelQueue: List<Item> = emptyList()
     private var candidates: List<String> = emptyList()
+    // URLs resolvidas so em memoria (5 min): pular de canal
+    // nao espera assinatura/direto de novo. Nunca guardadas.
+    private val candidateCache =
+        ConcurrentHashMap<String, Pair<Long, List<String>>>()
     private var candidateIndex = 0
     private var reconnects = 0
     private var lastPosition = 0L
@@ -231,6 +239,56 @@ class MainActivity : AppCompatActivity() {
         if (pos > 5000) prefs().edit().putLong("pos_" + item.ref.hashCode(), pos).apply()
     }
 
+    private fun stopEntryCinema() {
+        entryAnimators.forEach { it.cancel() }
+        entryAnimators.clear()
+    }
+
+    /** Fundo cinema animado leve da entrada: figuras mexendo
+     *  so com translate/rotate/alpha, sem video pesado. */
+    private fun entryCinemaBackground(): FrameLayout {
+        stopEntryCinema()
+        val bg = FrameLayout(this)
+        bg.isClickable = false
+        bg.isFocusable = false
+        fun shape(label: String, size: Float, color: Int,
+                  left: Int, top: Int, alpha: Float,
+                  dy: Float, rot: Float, dur: Long) {
+            val v = text(label, size, color, true)
+            v.alpha = alpha
+            val lp = FrameLayout.LayoutParams(-2, -2)
+            lp.leftMargin = dp(left); lp.topMargin = dp(top)
+            bg.addView(v, lp)
+            val move = ObjectAnimator.ofFloat(
+                v, "translationY", -dy, dy)
+            move.duration = dur
+            move.repeatMode = ValueAnimator.REVERSE
+            move.repeatCount = ValueAnimator.INFINITE
+            move.start(); entryAnimators.add(move)
+            val spin = ObjectAnimator.ofFloat(
+                v, "rotation", -rot, rot)
+            spin.duration = dur + 700
+            spin.repeatMode = ValueAnimator.REVERSE
+            spin.repeatCount = ValueAnimator.INFINITE
+            spin.start(); entryAnimators.add(spin)
+        }
+        // Fitas de filme atravessando a tela.
+        shape("▦ ▦ ▦ ▦ ▦ ▦ ▦ ▦ ▦ ▦", 30f, cyan, -20, 36,
+            0.20f, 10f, 3f, 4200)
+        shape("▦ ▦ ▦ ▦ ▦ ▦ ▦ ▦ ▦ ▦", 30f, cyan, -10, 560,
+            0.16f, 12f, -3f, 5200)
+        shape("▶", 72f, cyan, 70, 210, 0.42f, 22f, 7f, 2800)
+        shape("★", 48f, Color.parseColor("#FDE047"), 760, 150,
+            0.45f, 18f, 10f, 3300)
+        shape("🎟", 54f, Color.WHITE, 790, 400, 0.34f, 16f, -8f, 3600)
+        shape("🍿", 58f, Color.WHITE, 90, 430, 0.36f, 15f, 6f, 2600)
+        shape("🎬", 62f, Color.WHITE, 640, 330, 0.34f, 14f, -6f, 3100)
+        shape("●", 16f, cyan, 300, 520, 0.7f, 34f, 0f, 3000)
+        shape("●", 12f, cyan, 520, 560, 0.6f, 42f, 0f, 3800)
+        shape("●", 14f, cyan, 700, 500, 0.65f, 30f, 0f, 3400)
+        return bg
+    }
+
     // ---------- entrada (so ENTRAR, pelo MAC) ----------
     private fun showEntry(autoTry: Boolean) {
         entered = false
@@ -306,7 +364,10 @@ class MainActivity : AppCompatActivity() {
         footer.addView(focusable("SAIR", 13f) { confirmExit() })
         col.addView(footer, flp)
 
+        content.addView(entryCinemaBackground(),
+            FrameLayout.LayoutParams(-1, -1))
         val scroll = ScrollView(this)
+        scroll.setBackgroundColor(Color.TRANSPARENT)
         scroll.addView(col)
         content.addView(scroll, FrameLayout.LayoutParams(-1, -1))
         enter.requestFocus()
@@ -387,6 +448,7 @@ class MainActivity : AppCompatActivity() {
     )
 
     private fun showCatalog(tab: String) {
+        stopEntryCinema()
         entered = true
         startExpiryCountdown()
         currentTab = tab
@@ -1418,14 +1480,14 @@ class MainActivity : AppCompatActivity() {
         val loadControl = DefaultLoadControl.Builder()
             // Nasce curto para o primeiro quadro sair logo; depois
             // guarda mais para oscilacao nao virar travamento.
-            .setBufferDurationsMs(5000, 30000, 700, 1500)
-            .setTargetBufferBytes(32 * 1024 * 1024)
+            .setBufferDurationsMs(5000, 45000, 500, 1000)
+            .setTargetBufferBytes(48 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("Mozilla/5.0 (Linux; Android TV) NuvioPlayNativo")
-            .setConnectTimeoutMs(5000)
-            .setReadTimeoutMs(10000)
+            .setConnectTimeoutMs(3500)
+            .setReadTimeoutMs(7000)
             .setAllowCrossProtocolRedirects(true)
         val p = ExoPlayer.Builder(this)
             .setLoadControl(loadControl)
@@ -1446,6 +1508,7 @@ class MainActivity : AppCompatActivity() {
                     reconnects = 0
                     bufferingSeconds = 0
                     loadingView?.visibility = View.GONE
+                    handler.post { warmZapNeighbors() }
                 }
                 if (state == Player.STATE_BUFFERING && wantPlay) {
                     loadingView?.visibility = View.VISIBLE
@@ -1480,9 +1543,9 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- gestos do dedo (celular/tablet) ----------
     // Previa: dois toques ampliam sem recarregar.
-    // Tela cheia: arrastar para a esquerda volta para a grade
-    // (sem tela preta) e dois toques abrem a grade de canais
-    // por cima, para trocar de canal sem sair da tela cheia.
+    // Tela cheia canal: 1 toque abre a lista de canais,
+    // 2 toques pulam para o proximo canal; arrastar para a
+    // esquerda volta para a grade (sem tela preta).
     private fun installPlayerGestures(target: View) {
         var downX = 0f
         var downY = 0f
@@ -1504,7 +1567,12 @@ class MainActivity : AppCompatActivity() {
                                 showFullscreenTitle()
                                 showVodControls()
                             }
-                        } else showFullscreenTitle()
+                        } else if (channelGridHolder != null) {
+                            closeChannelGrid()
+                        } else {
+                            showFullscreenTitle()
+                            openChannelGrid()
+                        }
                     }
                     return true
                 }
@@ -1516,9 +1584,10 @@ class MainActivity : AppCompatActivity() {
                             // grade; mostram os controles.
                             showFullscreenTitle()
                             showVodControls()
-                        } else if (channelGridHolder != null) {
+                        } else {
                             closeChannelGrid()
-                        } else openChannelGrid()
+                            zap(1)
+                        }
                     } else {
                         currentItem?.let { openFullscreen(it) }
                     }
@@ -1591,7 +1660,7 @@ class MainActivity : AppCompatActivity() {
         fullscreenHolder?.requestFocus()
     }
 
-    /** Grade de canais por cima da tela cheia (dois toques).
+    /** Grade de canais por cima da tela cheia (1 toque).
      *  Tocar num canal troca na hora, sem sair da tela cheia. */
     private fun openChannelGrid() {
         if (channelGridHolder != null) return
@@ -1692,11 +1761,21 @@ class MainActivity : AppCompatActivity() {
     private fun syncVodControls() {
         if (!isVodPlaying()) return
         val p = player ?: return
-        val paused = !p.isPlaying
+        // Pausado e intencao do cliente (playWhenReady), nao
+        // isPlaying: carregando, isPlaying e falso e a bolinha
+        // ficava presa no meio mesmo depois do play.
+        val paused = !p.playWhenReady
         vodPlayBtn?.text = if (paused) "▶" else "❚❚"
         if (paused) {
+            vodCenterBtn?.animate()?.cancel()
+            vodCenterBtn?.alpha = 1f
+            vodCenterBtn?.scaleX = 1f
+            vodCenterBtn?.scaleY = 1f
             vodCenterBtn?.text = "▶"
             vodCenterBtn?.visibility = View.VISIBLE
+        } else if (System.currentTimeMillis() >=
+            vodCenterFlashUntil) {
+            vodCenterBtn?.visibility = View.GONE
         }
         val duration = p.duration
         vodTimeTotal?.text =
@@ -1724,22 +1803,32 @@ class MainActivity : AppCompatActivity() {
         }, 5000)
     }
 
+    private fun flashVodCenter(symbol: String) {
+        val center = vodCenterBtn ?: return
+        center.animate().cancel()
+        center.text = symbol
+        center.visibility = View.VISIBLE
+        center.alpha = 1f
+        center.scaleX = 0.86f
+        center.scaleY = 0.86f
+        vodCenterFlashUntil = System.currentTimeMillis() + 520
+        // Play moderno: flash curto que cresce e apaga; tocando,
+        // some de vez (mesmo se ainda estiver carregando).
+        center.animate().alpha(0f).scaleX(1.28f).scaleY(1.28f)
+            .setDuration(520).withEndAction {
+                vodCenterFlashUntil = 0L
+                syncVodControls()
+            }.start()
+    }
+
     private fun toggleVodPlayPause() {
         val p = player ?: return
-        if (p.isPlaying) {
+        if (p.playWhenReady) {
             p.pause()
-            vodCenterBtn?.text = "❚❚"
-            vodCenterBtn?.visibility = View.VISIBLE
-            handler.postDelayed({ syncVodControls() }, 700)
+            flashVodCenter("❚❚")
         } else {
             p.play()
-            vodCenterBtn?.text = "▶"
-            vodCenterBtn?.visibility = View.VISIBLE
-            handler.postDelayed({
-                if (player?.isPlaying == true) {
-                    vodCenterBtn?.visibility = View.GONE
-                }
-            }, 650)
+            flashVodCenter("▶")
         }
         showFullscreenTitle()
         showVodControls()
@@ -1815,17 +1904,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildVodControls(holder: FrameLayout) {
-        val center = text("▶", 38f, Color.WHITE, true)
+        val center = text("▶", 36f, Color.WHITE, true)
         center.gravity = Gravity.CENTER
-        center.background = bg(Color.argb(184, 4, 18, 46), 999,
-            Color.argb(217, 255, 255, 255))
+        center.setPadding(dp(6), 0, 0, 0)
+        center.elevation = dp(14).toFloat()
+        val centerBg = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(Color.argb(150, 14, 116, 144),
+                Color.argb(165, 4, 18, 46),
+                Color.argb(190, 2, 10, 28)))
+        centerBg.shape = GradientDrawable.OVAL
+        centerBg.setStroke(dp(1), Color.argb(190, 103, 232, 249))
+        center.background = centerBg
         center.isFocusable = true
         center.isClickable = true
         center.visibility = View.GONE
         center.setOnClickListener { toggleVodPlayPause() }
         vodCenterBtn = center
         holder.addView(center, FrameLayout.LayoutParams(
-            dp(92), dp(92), Gravity.CENTER))
+            dp(88), dp(88), Gravity.CENTER))
 
         val bar = LinearLayout(this)
         bar.orientation = LinearLayout.HORIZONTAL
@@ -2048,9 +2145,17 @@ class MainActivity : AppCompatActivity() {
         // a assinatura do proxy. O proxy entra depois so como
         // reserva. A URL so vive em memoria, nunca guardada.
         val token = ++playToken
+        val cached = candidateCache[item.ref]
+        if (cached != null &&
+            System.currentTimeMillis() - cached.first < 300000 &&
+            cached.second.isNotEmpty()) {
+            candidates = cached.second
+            startCandidate(0)
+        }
         var directDone = false
         var signDone = false
-        var started = false
+        var started = candidates.isNotEmpty() &&
+            candidateCache[item.ref] != null
         fun maybeFail() {
             if (directDone && signDone && !started &&
                 token == playToken) {
@@ -2077,10 +2182,17 @@ class MainActivity : AppCompatActivity() {
                     return@runOnUiThread
                 }
                 directDone = true
-                if (ordered.isNotEmpty() && !started) {
-                    candidates = ordered + candidates
-                    started = true
-                    startCandidate(0)
+                if (ordered.isNotEmpty()) {
+                    candidateCache[item.ref] =
+                        System.currentTimeMillis() to
+                        (ordered + candidates).distinct()
+                    if (!started) {
+                        candidates = ordered + candidates
+                        started = true
+                        startCandidate(0)
+                    } else if (candidates.isEmpty()) {
+                        candidates = ordered
+                    }
                 }
                 maybeFail()
             }
@@ -2097,6 +2209,8 @@ class MainActivity : AppCompatActivity() {
                     val full = if (proxy.startsWith("http")) proxy
                                else Api.BASE + proxy
                     if (full !in candidates) candidates = candidates + full
+                    candidateCache[item.ref] =
+                        System.currentTimeMillis() to candidates
                     if (!started) {
                         started = true
                         startCandidate(0)
@@ -2128,9 +2242,9 @@ class MainActivity : AppCompatActivity() {
         if (currentItem?.kind == "live") {
             builder.setLiveConfiguration(
                 MediaItem.LiveConfiguration.Builder()
-                    .setTargetOffsetMs(3000)
-                    .setMinOffsetMs(1500)
-                    .setMaxOffsetMs(8000)
+                    .setTargetOffsetMs(2500)
+                    .setMinOffsetMs(1000)
+                    .setMaxOffsetMs(6000)
                     .build())
         }
         p.setMediaItem(builder.build())
@@ -2146,11 +2260,63 @@ class MainActivity : AppCompatActivity() {
         bufferingSeconds = 0
     }
 
+    /** Prepara anterior/proximo (so resolve URL, nao toca
+     *  video nem gasta tela da lista): pular fica imediato. */
+    private fun warmZapNeighbors() {
+        val item = currentItem ?: return
+        if (item.kind != "live" || channelQueue.size < 2) return
+        val idx = channelQueue.indexOfFirst { it.ref == item.ref }
+        if (idx < 0) return
+        listOf(-1, 1).forEach { step ->
+            val next = channelQueue[
+                (idx + step + channelQueue.size) % channelQueue.size]
+            if (next.ref.isBlank() || next.adult) return@forEach
+            val hit = candidateCache[next.ref]
+            if (hit != null &&
+                System.currentTimeMillis() - hit.first < 240000) {
+                return@forEach
+            }
+            Api.post("/api/stream-proxy/direct",
+                JSONObject().put("ref", next.ref)) { direct ->
+                val urls = mutableListOf<String>()
+                val arr = direct?.optJSONArray("urls")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val u = arr.optString(i)
+                        if (u.isNotBlank()) urls.add(u)
+                    }
+                }
+                val ordered = urls.sortedBy {
+                    if (it.contains(".ts")) 0 else 1 }
+                if (ordered.isNotEmpty()) {
+                    val old = candidateCache[next.ref]?.second
+                        ?: emptyList()
+                    candidateCache[next.ref] =
+                        System.currentTimeMillis() to
+                        (ordered + old).distinct()
+                }
+            }
+            Api.post("/api/stream-proxy/sign",
+                JSONObject().put("ref", next.ref)) { signed ->
+                val proxy = signed?.optString("url") ?: ""
+                if (proxy.isNotBlank()) {
+                    val full = if (proxy.startsWith("http")) proxy
+                               else Api.BASE + proxy
+                    val old = candidateCache[next.ref]?.second
+                        ?: emptyList()
+                    candidateCache[next.ref] =
+                        System.currentTimeMillis() to
+                        (old + full).distinct()
+                }
+            }
+        }
+    }
+
     private fun tryNextCandidate(reason: String) {
         if (!wantPlay) return
         if (candidateIndex + 1 < candidates.size) {
             startCandidate(candidateIndex + 1)
-        } else if (reconnects < 2 && candidates.isNotEmpty()) {
+        } else if (reconnects < 3 && candidates.isNotEmpty()) {
             // Anti-travamento: reconecta no mesmo canal/servidor.
             reconnects++
             startCandidate(0)
@@ -2168,7 +2334,7 @@ class MainActivity : AppCompatActivity() {
             when (p.playbackState) {
                 Player.STATE_BUFFERING -> {
                     bufferingSeconds++
-                    if (bufferingSeconds >= 9) {
+                    if (bufferingSeconds >= 6) {
                         bufferingSeconds = 0
                         tryNextCandidate("buffer")
                     }
@@ -2179,7 +2345,7 @@ class MainActivity : AppCompatActivity() {
                         val pos = p.currentPosition
                         if (pos == lastPosition && currentItem?.kind == "live") {
                             stallSeconds++
-                            if (stallSeconds >= 7) {
+                            if (stallSeconds >= 5) {
                                 stallSeconds = 0
                                 tryNextCandidate("congelou")
                             }
