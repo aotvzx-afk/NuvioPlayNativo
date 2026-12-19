@@ -48,9 +48,11 @@ import androidx.media3.ui.PlayerView
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -62,7 +64,8 @@ import kotlin.concurrent.thread
  * esquerda + lista no meio + previa 16:9 a direita, ampliar sem
  * recarregar (mesmo player), motor Media3 com .ts direto e
  * anti-travamento que reconecta no mesmo canal/servidor.
- * Ativacao so pelo MAC, no mesmo servidor do Nuvio Play atual.
+ * Ativacao pelo MAC ou TESTE GRATIS de 4 horas (Force Play,
+ * gerado no servidor), no mesmo servidor do Nuvio Play atual.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -289,7 +292,7 @@ class MainActivity : AppCompatActivity() {
         return bg
     }
 
-    // ---------- entrada (so ENTRAR, pelo MAC) ----------
+    // ---------- entrada (ENTRAR pelo MAC + TESTE GRATIS) ----------
     private fun showEntry(autoTry: Boolean) {
         entered = false
         expiryLoopRunning = false
@@ -325,11 +328,56 @@ class MainActivity : AppCompatActivity() {
         }
         var canEnter = false
         var trying = false
+        var trialTrying = false
         lateinit var tryLogin: () -> Unit
         enter.setOnClickListener {
             if (canEnter) showCatalog("inicio") else tryLogin()
         }
-        col.addView(enter)
+        // TESTE GRATIS ao lado do ENTRAR (dono, 2026-12-19):
+        // gera direto no Force Play pelo servidor e carrega o
+        // catalogo; sem o login Force salvo pelo dono, o
+        // servidor avisa em preparacao e nada e gerado.
+        val trial = focusable("TESTE GRÁTIS · 4 HORAS", 18f) {
+            if (!trialTrying && !entered) {
+                trialTrying = true
+                status.text = "Carregando..."
+                status.setTextColor(silver)
+                startTrial { result ->
+                    trialTrying = false
+                    if (entered) return@startTrial
+                    if (result != null && result.optBoolean("ok")) {
+                        Api.token = result.optString("token")
+                        serverLabel = result.optString("serverLabel")
+                        expiresText = result.optLong("expiresAt")
+                            .takeIf { it > 0 }?.toString() ?: ""
+                        toast(result.optString("message")
+                            .ifBlank { "Teste liberado!" })
+                        showCatalog("inicio")
+                    } else {
+                        status.text = result?.optString("message")
+                            ?.ifBlank { "Não consegui gerar o teste agora." }
+                            ?: "Sem conexão. Tente de novo."
+                        status.setTextColor(silver)
+                    }
+                }
+            }
+        }
+        trial.background = bg(Color.parseColor("#005FC4"), 10, cyan)
+        trial.setTextColor(Color.WHITE)
+        trial.setOnFocusChangeListener { v, has ->
+            v.background = if (has) {
+                bg(Color.parseColor("#0E3A6E"), 10, cyan)
+            } else {
+                bg(Color.parseColor("#005FC4"), 10, cyan)
+            }
+            (v as TextView).setTextColor(Color.WHITE)
+        }
+        val actions = LinearLayout(this)
+        actions.orientation = LinearLayout.HORIZONTAL
+        actions.gravity = Gravity.CENTER
+        actions.addView(enter)
+        actions.addView(trial)
+        col.addView(actions)
         col.addView(status)
 
         val macCard = LinearLayout(this)
@@ -373,7 +421,7 @@ class MainActivity : AppCompatActivity() {
         enter.requestFocus()
 
         tryLogin = {
-            if (!entered && !canEnter && !trying) {
+            if (!entered && !canEnter && !trying && !trialTrying) {
                 trying = true
                 status.text = "Carregando..."
                 Api.post("/api/login-mac", JSONObject().put("mac", mac)) { result ->
@@ -392,14 +440,18 @@ class MainActivity : AppCompatActivity() {
                     status.setTextColor(green)
                     // Lista ativa entra sozinha, como no aplicativo atual.
                     handler.postDelayed({
-                        if (!entered && canEnter) showCatalog("inicio")
+                        if (!entered && canEnter && !trialTrying) {
+                            showCatalog("inicio")
+                        }
                     }, 1500)
                 } else {
                     status.text = result?.optString("message")
                         ?.ifBlank { "Este aparelho ainda não foi ativado. Envie o MAC que aparece na tela para ativar." }
                         ?: "Sem conexão. Confira a internet e aperte ENTRAR."
                     // Se ativar com o aplicativo aberto, entra sozinho sem fechar.
-                    handler.postDelayed({ tryLogin() }, 5000)
+                    if (!trialTrying) {
+                        handler.postDelayed({ tryLogin() }, 5000)
+                    }
                 }
             }
                 }
@@ -408,6 +460,109 @@ class MainActivity : AppCompatActivity() {
         if (!autoTry) {
             status.text = "Envie este MAC para ativar"
         } else tryLogin()
+    }
+
+    /** Gera o teste gratis no servidor (Force Play, 4 horas).
+     *  Se o painel pedir a verificacao Cap, resolve a prova
+     *  aqui no aparelho e tenta uma vez de novo. */
+    private fun startTrial(cb: (JSONObject?) -> Unit) {
+        fun attempt(caps: JSONObject?) {
+            val body = JSONObject()
+                .put("mac", mac)
+                .put("deviceId", "nativo-" + mac)
+            if (caps != null) body.put("caps", caps)
+            Api.postLong("/api/trial", body) { result ->
+                if (result != null && result.optBoolean("needsCap") &&
+                    caps == null) {
+                    val challenge = result.optJSONObject("capChallenge")
+                    val panel = result.optString("panel")
+                        .ifBlank { "forceplay" }
+                    thread(isDaemon = true) {
+                        val solution = challenge?.let { solveCap(it) }
+                        runOnUiThread {
+                            if (solution == null) cb(result)
+                            else attempt(JSONObject().put(panel, solution))
+                        }
+                    }
+                } else {
+                    runOnUiThread { cb(result) }
+                }
+            }
+        }
+        attempt(null)
+    }
+
+    private fun capPrng(seed: String, length: Int): String {
+        var state = 2166136261L
+        for (ch in seed) {
+            state = state xor ch.code.toLong()
+            state = (state + ((state shl 1) + (state shl 4) +
+                (state shl 7) + (state shl 8) +
+                (state shl 24))) and 0xFFFFFFFFL
+        }
+        val out = StringBuilder()
+        while (out.length < length) {
+            state = (state xor ((state shl 13) and 0xFFFFFFFFL)) and
+                0xFFFFFFFFL
+            state = state xor (state shr 17)
+            state = (state xor ((state shl 5) and 0xFFFFFFFFL)) and
+                0xFFFFFFFFL
+            out.append("%08x".format(state))
+        }
+        return out.substring(0, length)
+    }
+
+    private fun solveCap(challenge: JSONObject): JSONObject? {
+        return try {
+            val token = challenge.optString("token")
+            if (token.isBlank()) return null
+            val items = mutableListOf<Pair<String, String>>()
+            val format2 = challenge.optInt("format") == 2 &&
+                challenge.has("challenges")
+            if (format2) {
+                val arr = challenge.optJSONArray("challenges")
+                    ?: return null
+                for (i in 0 until arr.length()) {
+                    val payload = arr.optJSONObject(i)
+                        ?.optJSONObject("payload") ?: return null
+                    items.add(payload.optString("salt") to
+                        payload.optString("target"))
+                }
+            } else {
+                val c = challenge.optJSONObject("challenge")
+                    ?: return null
+                val count = c.optInt("c")
+                val saltLen = c.optInt("s")
+                val targetLen = c.optInt("d")
+                for (i in 1..count) {
+                    items.add(capPrng(token + i, saltLen) to
+                        capPrng(token + i + "d", targetLen))
+                }
+            }
+            val solutions = JSONArray()
+            val digest = MessageDigest.getInstance("SHA-256")
+            for ((salt, target) in items) {
+                var nonce = 0
+                while (true) {
+                    val hash = digest.digest(
+                        (salt + nonce).toByteArray(Charsets.UTF_8))
+                    val hex = hash.joinToString("") {
+                        "%02x".format(it)
+                    }
+                    if (hex.startsWith(target)) break
+                    nonce++
+                }
+                if (format2) {
+                    solutions.put(JSONObject().put("nonce", nonce))
+                } else {
+                    solutions.put(nonce)
+                }
+            }
+            JSONObject().put("token", token)
+                .put("solutions", solutions)
+        } catch (e: Exception) {
+            null
+        }
     }
 
     private fun askExistingMac() {

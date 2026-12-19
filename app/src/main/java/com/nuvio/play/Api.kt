@@ -23,17 +23,23 @@ object Api {
     fun post(path: String, body: JSONObject, cb: (JSONObject?) -> Unit) =
         request("POST", path, body, cb)
 
+    /** Gerar o teste pode demorar (painel + catalogo): espera mais. */
+    fun postLong(path: String, body: JSONObject,
+                 cb: (JSONObject?) -> Unit) =
+        request("POST", path, body, cb, readTimeoutMs = 90000)
+
     private fun request(method: String, path: String, body: JSONObject?,
-                        cb: (JSONObject?) -> Unit) {
+                        cb: (JSONObject?) -> Unit,
+                        readTimeoutMs: Int = 15000) {
         thread(isDaemon = true) {
             var result: JSONObject? = null
             try {
                 val conn = URL(BASE + path).openConnection() as HttpURLConnection
                 conn.requestMethod = method
                 conn.connectTimeout = 8000
-                conn.readTimeout = 15000
+                conn.readTimeout = readTimeoutMs
                 conn.setRequestProperty("Content-Type", "application/json")
-                conn.setRequestProperty("User-Agent", "NuvioPlayNativo/2.0.2 Android")
+                conn.setRequestProperty("User-Agent", "NuvioPlayNativo/2.0.7 Android")
                 if (token.isNotEmpty()) {
                     conn.setRequestProperty("Authorization", "Bearer $token")
                 }
