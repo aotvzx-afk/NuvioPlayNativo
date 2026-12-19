@@ -1266,7 +1266,9 @@ class MainActivity : AppCompatActivity() {
             playItem(item)
         }
         val holder = FrameLayout(this)
-        holder.setBackgroundColor(Color.BLACK)
+        // Azul, nao preto: se o player demorar, nunca sobra
+        // uma tela preta so com o Favoritar.
+        holder.setBackgroundColor(navy)
         holder.tag = "fullscreen"
         holder.isFocusable = true
         fullscreenHolder = holder
@@ -1286,6 +1288,11 @@ class MainActivity : AppCompatActivity() {
         }
         holder.addView(fav, FrameLayout.LayoutParams(
             -2, -2, Gravity.BOTTOM or Gravity.START))
+        // Voltar sempre visivel no dedo (filmes, series e
+        // canais), alem do arrasto e do gesto do Android.
+        val back = focusable("‹ Voltar", 14f) { exitFullscreen() }
+        holder.addView(back, FrameLayout.LayoutParams(
+            -2, -2, Gravity.BOTTOM or Gravity.END))
         root.addView(holder, FrameLayout.LayoutParams(-1, -1))
         holder.requestFocus()
         handler.postDelayed({ fullscreenTitle?.visibility = View.GONE }, 4000)
