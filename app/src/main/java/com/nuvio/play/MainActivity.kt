@@ -147,14 +147,14 @@ class MainActivity : AppCompatActivity() {
     // maior com fila limitada: grade cheia nao trava a tela
     // nem estoura memoria com capa original gigante.
     private val imageCache = object : LruCache<String, Bitmap>(
-        minOf(24 * 1024,
+        minOf(16 * 1024,
             (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt()
                 .coerceAtLeast(4 * 1024))) {
         override fun sizeOf(key: String, value: Bitmap): Int =
             maxOf(1, value.byteCount / 1024)
     }
     private val imagePool = ThreadPoolExecutor(
-        6, 8, 60, TimeUnit.SECONDS, LinkedBlockingQueue(320),
+        3, 4, 60, TimeUnit.SECONDS, LinkedBlockingQueue(96),
         ThreadPoolExecutor.DiscardOldestPolicy())
     private val imageInflight =
         ConcurrentHashMap<String,
@@ -220,6 +220,9 @@ class MainActivity : AppCompatActivity() {
     // ---------- ciclo de vida ----------
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Trava horizontal: nao gira no celular.
+        requestedOrientation =
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility =
@@ -283,20 +286,20 @@ class MainActivity : AppCompatActivity() {
         val col = LinearLayout(this)
         col.orientation = LinearLayout.VERTICAL
         col.gravity = Gravity.CENTER_HORIZONTAL
-        col.setPadding(dp(24), dp(16), dp(24), dp(16))
+        col.setPadding(dp(22), dp(10), dp(22), dp(10))
         col.background = GradientDrawable(
             GradientDrawable.Orientation.TL_BR,
             intArrayOf(navy, navy2, Color.parseColor("#062A5E")))
 
-        val logo = text("N PLAY", 46f, Color.WHITE, true)
+        val logo = text("N PLAY", 40f, Color.WHITE, true)
         logo.gravity = Gravity.CENTER
         col.addView(logo)
-        val sub = text("NUVIO IA", 17f, red, true)
+        val sub = text("NUVIO IA", 15f, red, true)
         sub.gravity = Gravity.CENTER
         col.addView(sub)
-        val phrase = text("Assista tudo. Sem complicação.", 15f, silver)
+        val phrase = text("Assista tudo. Sem complicação.", 14f, silver)
         phrase.gravity = Gravity.CENTER
-        phrase.setPadding(0, dp(8), 0, dp(14))
+        phrase.setPadding(0, dp(5), 0, dp(10))
         col.addView(phrase)
 
         val status = text(
@@ -305,7 +308,7 @@ class MainActivity : AppCompatActivity() {
         status.gravity = Gravity.CENTER
         status.setPadding(0, dp(12), 0, 0)
 
-        val enter = text("ENTRAR", 21f, Color.WHITE, true)
+        val enter = text("ENTRAR", 19f, Color.WHITE, true)
         enter.gravity = Gravity.CENTER
         enter.isFocusable = true
         enter.isClickable = true
@@ -326,7 +329,7 @@ class MainActivity : AppCompatActivity() {
         }
         // Botao normal: largura fixa proporcional e
         // centralizado, nunca ocupando a tela toda.
-        val enterLp = LinearLayout.LayoutParams(dp(260), dp(54))
+        val enterLp = LinearLayout.LayoutParams(dp(240), dp(50))
         enterLp.gravity = Gravity.CENTER_HORIZONTAL
         col.addView(enter, enterLp)
         val statusLp = LinearLayout.LayoutParams(-2, -2)
@@ -337,13 +340,13 @@ class MainActivity : AppCompatActivity() {
         macCard.orientation = LinearLayout.VERTICAL
         macCard.gravity = Gravity.CENTER_HORIZONTAL
         macCard.background = bg(navy2, 12)
-        macCard.setPadding(dp(20), dp(12), dp(20), dp(12))
+        macCard.setPadding(dp(18), dp(9), dp(18), dp(9))
         val macTitle = text(
             "Passe este código para quem te vendeu para ativar",
             13f, silver)
         macTitle.gravity = Gravity.CENTER
         macCard.addView(macTitle)
-        val macView = text(mac, 23f, Color.WHITE, true)
+        val macView = text(mac, 21f, Color.WHITE, true)
         macView.gravity = Gravity.CENTER
         macCard.addView(macView)
         val copy = focusable("COPIAR MAC", 14f) {
@@ -353,7 +356,7 @@ class MainActivity : AppCompatActivity() {
         }
         macCard.addView(copy)
         val lp = LinearLayout.LayoutParams(-2, -2)
-        lp.topMargin = dp(14)
+        lp.topMargin = dp(10)
         lp.gravity = Gravity.CENTER_HORIZONTAL
         col.addView(macCard, lp)
 
@@ -361,7 +364,7 @@ class MainActivity : AppCompatActivity() {
         footer.orientation = LinearLayout.HORIZONTAL
         footer.gravity = Gravity.CENTER
         val flp = LinearLayout.LayoutParams(-2, -2)
-        flp.topMargin = dp(12)
+        flp.topMargin = dp(8)
         flp.gravity = Gravity.CENTER_HORIZONTAL
         footer.addView(focusable("Usar MAC já ativado", 13f) { askExistingMac() })
         footer.addView(focusable("SAIR", 13f) { confirmExit() })
@@ -398,6 +401,7 @@ class MainActivity : AppCompatActivity() {
                                     .ifBlank {
                                         result.optString("expiresAt")
                                     }
+                            Api.cacheScope = mac + "|" + serverLabel
                             canEnter = true
                             status.text = "Servidor " + serverLabel +
                                 if (clientName.isNotBlank()) {
@@ -407,6 +411,13 @@ class MainActivity : AppCompatActivity() {
                             // Lista ativa entra na hora, sem
                             // espera desnecessaria na entrada.
                             showCatalog("inicio")
+                            // Pre-busca leve da grade igual ao
+                            // site, sem disputar com a entrada.
+                            handler.postDelayed({
+                                if (entered) Api.get(
+                                    "/api/catalog?kind=live&mode=items" +
+                                        "&limit=80&offset=0") {}
+                            }, 250)
                         } else {
                             status.text = result
                                 ?.optString("message")
@@ -546,16 +557,18 @@ class MainActivity : AppCompatActivity() {
     /** Lista leve: sem animacao de item, tamanho fixo e
      *  pre-busca de itens logo abaixo da tela. */
     private fun fastList(rv: RecyclerView) {
-        rv.setHasFixedSize(true)
+        rv.setHasFixedSize(false)
         rv.itemAnimator = null
-        rv.setItemViewCacheSize(12)
+        rv.setItemViewCacheSize(4)
+        rv.overScrollMode = View.OVER_SCROLL_NEVER
+        rv.isNestedScrollingEnabled = false
         (rv.layoutManager as? LinearLayoutManager)
-            ?.setInitialPrefetchItemCount(12)
+            ?.setInitialPrefetchItemCount(4)
     }
 
     private fun prefetchCovers(items: List<Item>, width: Int,
                                count: Int) {
-        items.take(count).forEach { prefetchImage(it.cover, width) }
+        items.take(minOf(count, 8)).forEach { prefetchImage(it.cover, width) }
     }
 
     private fun renderHome(body: FrameLayout) {
@@ -673,11 +686,11 @@ class MainActivity : AppCompatActivity() {
                         it.name.lowercase()) !in have
                 }.take(maxOf(0, 120 - adapter.itemCount)))
             }
-            prefetchCovers(items, 342, 20)
+            prefetchCovers(items, 342, 8)
         }
         for (kind in listOf("movie", "series")) {
             Api.get("/api/catalog?kind=$kind&mode=items" +
-                    "&limit=240&offset=0") { json ->
+                    "&limit=80&offset=0") { json ->
                 synchronized(found) {
                     found.addAll(parseItems(json, kind))
                 }
@@ -691,6 +704,7 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- canais: categorias | lista | previa 16:9 ----------
     private fun renderLive(body: FrameLayout) {
+        stopPlayback()
         val row = LinearLayout(this)
         row.orientation = LinearLayout.HORIZONTAL
 
@@ -698,7 +712,8 @@ class MainActivity : AppCompatActivity() {
         catList.layoutManager = LinearLayoutManager(this)
         fastList(catList)
         val chanList = RecyclerView(this)
-        chanList.layoutManager = LinearLayoutManager(this)
+        val chanLayout = LinearLayoutManager(this)
+        chanList.layoutManager = chanLayout
         fastList(chanList)
 
         val previewCol = LinearLayout(this)
@@ -708,12 +723,10 @@ class MainActivity : AppCompatActivity() {
         previewHolder!!.isFocusable = true
         previewHolder!!.isClickable = true
         previewHolder!!.setOnClickListener {
-            // OK do controle remoto amplia. No dedo, ampliar e
-            // com dois toques (gesto abaixo consome o toque).
             currentItem?.let { openFullscreen(it) }
         }
         installPlayerGestures(previewHolder!!)
-        previewName = text("Toque num canal", 16f, Color.WHITE, true)
+        previewName = text("Carregando...", 16f, Color.WHITE, true)
         previewName!!.setPadding(dp(8), dp(8), dp(8), dp(4))
         val hint = text("Um toque: prévia · Dois toques: tela cheia", 12f, silver)
         hint.setPadding(dp(8), 0, dp(8), dp(8))
@@ -729,6 +742,11 @@ class MainActivity : AppCompatActivity() {
 
         val allChannels = mutableListOf<Item>()
         var showingAll = true
+        var selectedCategory = ""
+        var categoryOffset = 0
+        var categoryLoading = false
+        var categoryExhausted = false
+        var categoriesShown = false
         val chanAdapter = ChannelAdapter(emptyList(),
             onFocus = { item -> previewChannel(item) },
             onClick = { item ->
@@ -743,72 +761,121 @@ class MainActivity : AppCompatActivity() {
             val visible = visibleOf(list)
             channelQueue = visible
             chanAdapter.setItems(visible)
-            prefetchCovers(visible, 185, 16)
+            prefetchCovers(visible, 185, 8)
         }
-        previewName!!.text = "Carregando..."
-
-        Api.get("/api/catalog?kind=live&mode=categories&counts=1") { catJson ->
-            val cats = parseCategories(catJson)
-                .filter { adultAllowed() || !isAdultText(it.name) }
-            runOnUiThread {
-                if (currentTab != "live") return@runOnUiThread
-                val entries = listOf(Category("", "Todos", 0)) + cats
-                catList.adapter = CategoryAdapter(entries) { cat ->
-                    if (cat.id.isBlank()) {
-                        showingAll = true
-                        showChannels(allChannels)
-                    } else {
-                        showingAll = false
-                        previewName!!.text = "Carregando..."
-                        Api.get("/api/catalog?kind=live&mode=items&limit=600" +
-                            "&categoryId=" + Api.enc(cat.id)) { json ->
-                            val items = parseItems(json, "live")
-                            runOnUiThread {
-                                if (currentTab == "live" &&
-                                    !showingAll) {
-                                    previewName!!.text =
-                                        "Toque num canal"
-                                    showChannels(items)
-                                }
-                            }
-                        }
+        fun loadCategoryPage() {
+            if (showingAll || categoryLoading ||
+                categoryExhausted) return
+            categoryLoading = true
+            val catId = selectedCategory
+            val at = categoryOffset
+            Api.get("/api/catalog?kind=live&mode=items&limit=120" +
+                "&offset=$at&categoryId=" + Api.enc(catId)) { json ->
+                val items = parseItems(json, "live")
+                val total = json?.optInt("total") ?: 0
+                runOnUiThread {
+                    if (currentTab != "live" || showingAll ||
+                        selectedCategory != catId) {
+                        return@runOnUiThread
                     }
+                    categoryLoading = false
+                    categoryOffset = at + items.size
+                    if (items.size < 120 ||
+                        (total > 0 && categoryOffset >= total)) {
+                        categoryExhausted = true
+                    }
+                    previewName!!.text = "Toque num canal"
+                    val visible = visibleOf(items)
+                    if (at == 0) {
+                        channelQueue = visible
+                        chanAdapter.setItems(visible)
+                    } else {
+                        channelQueue = channelQueue + visible
+                        chanAdapter.appendItems(visible)
+                    }
+                    prefetchCovers(visible, 185, 8)
                 }
             }
         }
-        // Progressivo: primeira pagina mostra logo, a segunda
-        // anexa atras sem travar a abertura dos canais.
-        fun loadLivePage(offset: Int) {
+        chanList.addOnScrollListener(
+            object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(rv: RecyclerView,
+                                        dx: Int, dy: Int) {
+                    if (dy <= 0 || showingAll) return
+                    val last = chanLayout
+                        .findLastVisibleItemPosition()
+                    if (last >= chanAdapter.itemCount - 12) {
+                        loadCategoryPage()
+                    }
+                }
+            })
+        fun showCategories(json: JSONObject?) {
+            if (categoriesShown || currentTab != "live") return
+            val cats = parseCategories(json)
+                .filter { adultAllowed() || !isAdultText(it.name) }
+            if (cats.isEmpty()) return
+            categoriesShown = true
+            val entries = listOf(Category("", "Todos", 0)) + cats
+            catList.adapter = CategoryAdapter(entries) { cat ->
+                if (cat.id.isBlank()) {
+                    showingAll = true
+                    selectedCategory = ""
+                    showChannels(allChannels)
+                } else {
+                    showingAll = false
+                    selectedCategory = cat.id
+                    categoryOffset = 0
+                    categoryLoading = false
+                    categoryExhausted = false
+                    previewName!!.text = "Carregando..."
+                    chanAdapter.setItems(emptyList())
+                    loadCategoryPage()
+                }
+            }
+            // Foco nasce em Todos, igual ao site: abrir a grade
+            // nao dispara previa/player sozinho e nao trava.
+            handler.postDelayed({
+                catList.getChildAt(0)?.requestFocus()
+            }, 80)
+        }
+        // Uma leitura so: a resposta de itens ja traz as
+        // categorias com contagem. Antes eram duas leituras
+        // paralelas da lista inteira e a grade demorava.
+        // Primeira pagina leve (80) desenha logo; o resto
+        // anexa atras, em lotes, sem bloquear a tela.
+        fun loadLivePage(offset: Int, limit: Int) {
             Api.get("/api/catalog?kind=live&mode=items" +
-                "&limit=300&offset=$offset") { json ->
+                "&limit=$limit&offset=$offset") { json ->
                 val items = parseItems(json, "live")
                 val total = json?.optInt("total") ?: 0
                 runOnUiThread {
                     if (currentTab != "live") return@runOnUiThread
+                    showCategories(json)
                     val known = allChannels.map { it.ref }.toSet()
                     val fresh = items.filter { it.ref !in known }
                     allChannels.addAll(fresh)
                     if (offset == 0) {
                         previewName!!.text = "Toque num canal"
                         if (showingAll) showChannels(allChannels)
-                        handler.postDelayed({
-                            chanList.getChildAt(0)?.requestFocus()
-                        }, 120)
                     } else if (showingAll) {
                         val visible = visibleOf(fresh)
                         channelQueue = channelQueue + visible
                         chanAdapter.appendItems(visible)
-                        prefetchCovers(visible, 185, 12)
+                        prefetchCovers(visible, 185, 8)
                     }
                     val next = offset + items.size
-                    if (items.size >= 300 && next < 600 &&
+                    if (items.isNotEmpty() && next < 600 &&
                         (total <= 0 || next < total)) {
-                        loadLivePage(next)
+                        handler.postDelayed({
+                            if (currentTab == "live") {
+                                loadLivePage(next, 220)
+                            }
+                        }, 350)
                     }
                 }
             }
         }
-        loadLivePage(0)
+        loadLivePage(0, 80)
     }
 
     // ---------- filmes / series ----------
@@ -829,20 +896,19 @@ class MainActivity : AppCompatActivity() {
         row.addView(grid, LinearLayout.LayoutParams(0, -1, 0.78f))
         body.addView(row, FrameLayout.LayoutParams(-1, -1))
 
-        // Primeira pagina pequena mostra logo; o resto anexa
-        // ao rolar (sem esperar o catalogo inteiro).
         var generation = 0
         var offset = 0
         var loading = false
         var exhausted = false
         var categoryId = ""
+        var categoriesShown = false
         fun loadPage() {
             if (loading || exhausted) return
             loading = true
             val gen = generation
             val at = offset
             val path = "/api/catalog?kind=$kind&mode=items" +
-                "&limit=150&offset=$at" +
+                "&limit=60&offset=$at" +
                 if (categoryId.isNotBlank())
                     "&categoryId=" + Api.enc(categoryId) else ""
             Api.get(path) { json ->
@@ -856,13 +922,26 @@ class MainActivity : AppCompatActivity() {
                     }
                     loading = false
                     offset = at + raw.size
-                    if (raw.size < 150 ||
+                    if (raw.size < 60 ||
                         (total > 0 && offset >= total)) {
                         exhausted = true
                     }
+                    // Categorias vem na mesma resposta: sem
+                    // segunda leitura paralela da lista.
+                    if (!categoriesShown) {
+                        val cats = parseCategories(json).filter {
+                            adultAllowed() || !isAdultText(it.name)
+                        }
+                        if (cats.isNotEmpty()) {
+                            categoriesShown = true
+                            catList.adapter = CategoryAdapter(
+                                listOf(Category("", "Todos", 0)) +
+                                    cats) { loadItems(it.id) }
+                        }
+                    }
                     if (at == 0) adapter.setItems(items)
                     else adapter.appendItems(items)
-                    prefetchCovers(items, 342, 20)
+                    prefetchCovers(items, 342, 8)
                 }
             }
         }
@@ -882,20 +961,9 @@ class MainActivity : AppCompatActivity() {
                     if (dy <= 0) return
                     val last = gridLayout
                         .findLastVisibleItemPosition()
-                    if (last >= adapter.itemCount - 25) loadPage()
+                    if (last >= adapter.itemCount - 15) loadPage()
                 }
             })
-        Api.get("/api/catalog?kind=$kind&mode=categories&counts=1") { json ->
-            val cats = parseCategories(json)
-                .filter { adultAllowed() || !isAdultText(it.name) }
-            runOnUiThread {
-                if (currentTab != kind) return@runOnUiThread
-                catList.adapter = CategoryAdapter(
-                    listOf(Category("", "Todos", 0)) + cats) {
-                    loadItems(it.id)
-                }
-            }
-        }
         loadItems("")
     }
 
@@ -945,7 +1013,7 @@ class MainActivity : AppCompatActivity() {
             listOf(Category("", "Carregando...", 0))) { cat ->
             selected = cat.id
             gridAdapter.setItems(allItems.filter { matches(it) })
-            prefetchCovers(gridAdapter.snapshot(), 342, 20)
+            prefetchCovers(gridAdapter.snapshot(), 342, 8)
         }
         catList.adapter = catAdapter
 
@@ -981,7 +1049,7 @@ class MainActivity : AppCompatActivity() {
             val first = allItems.isEmpty()
             allItems.addAll(fresh)
             gridAdapter.appendItems(fresh.filter { matches(it) })
-            prefetchCovers(fresh, 342, 20)
+            prefetchCovers(fresh, 342, 8)
             if (first) refreshCategories(force = true)
         }
         fun finish() {
@@ -1034,7 +1102,7 @@ class MainActivity : AppCompatActivity() {
                     if (items.size >= limit && next < 4800 &&
                         (total <= 0 || next < total) &&
                         currentTab == theme) {
-                        fetchPage(kind, next, 480)
+                        fetchPage(kind, next, 240)
                     } else {
                         jobDone()
                     }
@@ -1042,7 +1110,7 @@ class MainActivity : AppCompatActivity() {
             }
             for (kind in listOf("series", "movie", "live")) {
                 pending++
-                fetchPage(kind, 0, 240)
+                fetchPage(kind, 0, 120)
             }
             return
         }
@@ -1067,7 +1135,7 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread { pending += cats.size }
                 for (cat in cats) {
                     Api.get("/api/catalog?kind=$kind&mode=items" +
-                            "&limit=480&categoryId=" +
+                            "&limit=240&categoryId=" +
                             Api.enc(cat.id)) { itemJson ->
                         val items = parseItems(itemJson, kind)
                         runOnUiThread { addPage(items) }
@@ -1094,6 +1162,7 @@ class MainActivity : AppCompatActivity() {
         input.setPadding(dp(14), dp(10), dp(14), dp(10))
         val grid = RecyclerView(this)
         grid.layoutManager = GridLayoutManager(this, 5)
+        fastList(grid)
         val go = focusable("Buscar", 16f) {
             val q = input.text.toString().trim()
             if (q.length < 2) { toast("Digite pelo menos 2 letras"); return@focusable }
@@ -1806,6 +1875,9 @@ class MainActivity : AppCompatActivity() {
                             showFullscreenTitle()
                             openChannelGrid()
                         }
+                    } else if (currentItem?.kind == "live") {
+                        // 1 clique na previa: grade de canais.
+                        openChannelGrid()
                     }
                     return true
                 }
@@ -1818,8 +1890,10 @@ class MainActivity : AppCompatActivity() {
                             // os controles.
                             showVodChrome()
                         } else {
+                            // 2 cliques: alterna ampliar/voltar
+                            // para a grade com previa.
                             closeChannelGrid()
-                            zap(1)
+                            exitFullscreen()
                         }
                     } else {
                         currentItem?.let { openFullscreen(it) }
@@ -1925,13 +1999,19 @@ class MainActivity : AppCompatActivity() {
         col.addView(title)
         val grid = RecyclerView(this)
         grid.layoutManager = GridLayoutManager(this, 3)
+        fastList(grid)
         grid.adapter = ChannelAdapter(channelQueue,
             onFocus = {},
             onClick = { next ->
+                val wasFullscreen = fullscreenHolder != null
                 closeChannelGrid()
-                fullscreenTitle?.text = next.name
-                showFullscreenTitle()
-                if (next.ref != currentItem?.ref) playItem(next)
+                if (wasFullscreen) {
+                    fullscreenTitle?.text = next.name
+                    showFullscreenTitle()
+                    if (next.ref != currentItem?.ref) playItem(next)
+                } else {
+                    previewChannel(next)
+                }
             })
         col.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f))
         holder.addView(col, FrameLayout.LayoutParams(-1, -1))
@@ -3006,7 +3086,7 @@ class MainActivity : AppCompatActivity() {
         if (url.isBlank()) {
             view.tag = null
             view.setImageDrawable(null)
-            view.background = bg(navy2, 6)
+            view.setBackgroundColor(navy2)
             return
         }
         val key = thumbUrl(url, width)
@@ -3018,7 +3098,7 @@ class MainActivity : AppCompatActivity() {
         // Placeholder imediato: nunca sobra a capa do item
         // anterior na celula reciclada enquanto baixa.
         view.setImageDrawable(null)
-        view.background = bg(navy2, 6)
+        view.setBackgroundColor(navy2)
         fetchImage(key, url, width, view)
     }
 
@@ -3078,10 +3158,10 @@ class MainActivity : AppCompatActivity() {
                                targetWidth: Int): Bitmap? {
         return try {
             val conn = URL(url).openConnection() as HttpURLConnection
-            conn.connectTimeout = 5000
-            conn.readTimeout = 7000
+            conn.connectTimeout = 3500
+            conn.readTimeout = 5000
             conn.setRequestProperty("User-Agent",
-                "NuvioPlayNativo/2.0.11 Android")
+                "NuvioPlayNativo/2.0.14 Android")
             conn.setRequestProperty("Accept-Encoding", "gzip")
             if (conn.responseCode !in 200..299) {
                 conn.disconnect()
@@ -3099,7 +3179,7 @@ class MainActivity : AppCompatActivity() {
                     val read = input.read(buffer)
                     if (read < 0) break
                     total += read
-                    if (total > 3 * 1024 * 1024) break
+                    if (total > 900 * 1024) break
                     out.write(buffer, 0, read)
                 }
                 out.toByteArray()
@@ -3118,6 +3198,7 @@ class MainActivity : AppCompatActivity() {
             }
             val options = BitmapFactory.Options()
             options.inSampleSize = sample
+            options.inPreferredConfig = Bitmap.Config.RGB_565
             BitmapFactory.decodeByteArray(
                 bytes, 0, bytes.size, options)
         } catch (e: Exception) {
@@ -3136,9 +3217,15 @@ class MainActivity : AppCompatActivity() {
             items.addAll(list)
             notifyDataSetChanged()
         }
-        inner class Holder(val view: TextView) : RecyclerView.ViewHolder(view)
+        inner class Holder(val view: TextView) :
+            RecyclerView.ViewHolder(view) {
+            val normalBg = bg(navy2, 8)
+            val focusBg = bg(Color.parseColor("#0E3A6E"), 8, cyan)
+        }
         override fun onCreateViewHolder(parent: ViewGroup, type: Int): Holder {
             val t = text("", 15f, silver, true)
+            t.maxLines = 1
+            t.ellipsize = android.text.TextUtils.TruncateAt.END
             t.isFocusable = true
             t.isClickable = true
             t.setPadding(dp(14), dp(12), dp(14), dp(12))
@@ -3150,10 +3237,12 @@ class MainActivity : AppCompatActivity() {
             val cat = items[position]
             holder.view.text = cat.name +
                 if (cat.count > 0) "  (${cat.count})" else ""
-            holder.view.background = bg(navy2, 8)
+            holder.view.background =
+                if (holder.view.hasFocus()) holder.focusBg
+                else holder.normalBg
             holder.view.setOnFocusChangeListener { v, has ->
-                v.background = if (has)
-                    bg(Color.parseColor("#0E3A6E"), 8, cyan) else bg(navy2, 8)
+                v.background = if (has) holder.focusBg
+                    else holder.normalBg
                 (v as TextView).setTextColor(if (has) Color.WHITE else silver)
             }
             holder.view.setOnClickListener { onClick(cat) }
@@ -3182,6 +3271,8 @@ class MainActivity : AppCompatActivity() {
                            val label: TextView) :
             RecyclerView.ViewHolder(row) {
             var focusTimer: Runnable? = null
+            val normalBg = bg(navy2, 8)
+            val focusBg = bg(Color.parseColor("#0E3A6E"), 8, cyan)
         }
         override fun onCreateViewHolder(parent: ViewGroup, type: Int): Holder {
             val row = LinearLayout(this@MainActivity)
@@ -3195,6 +3286,8 @@ class MainActivity : AppCompatActivity() {
             logo.scaleType = ImageView.ScaleType.FIT_CENTER
             row.addView(logo, LinearLayout.LayoutParams(dp(52), dp(36)))
             val label = text("", 16f, Color.WHITE)
+            label.maxLines = 1
+            label.ellipsize = android.text.TextUtils.TruncateAt.END
             label.setPadding(dp(10), 0, 0, 0)
             row.addView(label, LinearLayout.LayoutParams(0, -2, 1f))
             return Holder(row, logo, label)
@@ -3210,20 +3303,15 @@ class MainActivity : AppCompatActivity() {
         override fun onBindViewHolder(holder: Holder, position: Int) {
             val item = items[position]
             holder.label.text = "${position + 1}  ${item.name}"
-            holder.row.background = bg(navy2, 8)
+            holder.row.background =
+                if (holder.row.hasFocus()) holder.focusBg
+                else holder.normalBg
             loadImage(item.cover, holder.logo, 185)
-            // Pre-busca leve dos logos seguintes.
-            if (position % 4 == 0) {
-                for (next in position + 1..
-                        minOf(position + 8, items.size - 1)) {
-                    prefetchImage(items[next].cover, 185)
-                }
-            }
             holder.focusTimer?.let { handler.removeCallbacks(it) }
             holder.focusTimer = null
             holder.row.setOnFocusChangeListener { v, has ->
-                v.background = if (has)
-                    bg(Color.parseColor("#0E3A6E"), 8, cyan) else bg(navy2, 8)
+                v.background = if (has) holder.focusBg
+                    else holder.normalBg
                 if (has) {
                     // Previa ao focar, com respiro para nao abrir
                     // canal atras de canal ao segurar a seta.
@@ -3259,7 +3347,11 @@ class MainActivity : AppCompatActivity() {
             notifyItemRangeInserted(at, list.size)
         }
         inner class Holder(val col: LinearLayout, val cover: ImageView,
-                           val label: TextView) : RecyclerView.ViewHolder(col)
+                           val label: TextView) :
+            RecyclerView.ViewHolder(col) {
+            val normalBg = bg(navy, 8)
+            val focusBg = bg(Color.parseColor("#0E3A6E"), 8, cyan)
+        }
         override fun onCreateViewHolder(parent: ViewGroup, type: Int): Holder {
             val col = LinearLayout(this@MainActivity)
             col.orientation = LinearLayout.VERTICAL
@@ -3286,18 +3378,13 @@ class MainActivity : AppCompatActivity() {
         override fun onBindViewHolder(holder: Holder, position: Int) {
             val item = items[position]
             holder.label.text = item.name
-            holder.col.background = bg(navy, 8)
+            holder.col.background =
+                if (holder.col.hasFocus()) holder.focusBg
+                else holder.normalBg
             loadImage(item.cover, holder.cover, 342)
-            // Pre-busca leve das capas visiveis/seguintes.
-            if (position % 5 == 0) {
-                for (next in position + 1..
-                        minOf(position + 10, items.size - 1)) {
-                    prefetchImage(items[next].cover, 342)
-                }
-            }
             holder.col.setOnFocusChangeListener { v, has ->
-                v.background = if (has)
-                    bg(Color.parseColor("#0E3A6E"), 8, cyan) else bg(navy, 8)
+                v.background = if (has) holder.focusBg
+                    else holder.normalBg
             }
             holder.col.setOnClickListener { onClick(item) }
         }

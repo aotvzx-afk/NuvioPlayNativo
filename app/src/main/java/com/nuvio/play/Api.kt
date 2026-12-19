@@ -23,24 +23,42 @@ object Api {
 
     // Pool fixo em vez de uma thread nova por pedido: as
     // paginas do catalogo progressivo nao disputam a tela.
-    private val pool = Executors.newFixedThreadPool(6)
+    private val pool = Executors.newFixedThreadPool(4)
 
-    // Cache curto de leitura do catalogo (45s, por token):
-    // voltar numa aba nao espera a rede de novo. Trocar de
-    // servidor troca o token e o cache nao mistura listas.
+    // Cache de leitura do catalogo (10 min, por MAC+servidor):
+    // voltar numa aba nao espera a rede de novo e relogar nao
+    // apaga a grade ja lida. Trocar de servidor troca o escopo.
+    @Volatile var cacheScope: String = ""
     private val getCache =
         ConcurrentHashMap<String, Pair<Long, JSONObject>>()
+    private val getInflight =
+        ConcurrentHashMap<String, MutableList<(JSONObject?) -> Unit>>()
 
     fun get(path: String, cb: (JSONObject?) -> Unit) {
         if (path.startsWith("/api/catalog")) {
-            val hit = getCache[token + "|" + path]
+            val key = cacheScope + "|" + path
+            val hit = getCache[key]
             if (hit != null &&
-                System.currentTimeMillis() - hit.first < 45000) {
-                // Mesmo contrato de thread da rede: callback
-                // fora da tela, quem chama volta com runOnUiThread.
+                System.currentTimeMillis() - hit.first < 600000) {
                 pool.execute { cb(hit.second) }
                 return
             }
+            // Pedido igual ja em voo (pre-busca + clique na aba)
+            // compartilha a mesma leitura: nada de duas grades
+            // disputando rede/CPU e travando a abertura.
+            val waiters = getInflight.putIfAbsent(
+                key, mutableListOf(cb))
+            if (waiters != null) {
+                synchronized(waiters) { waiters.add(cb) }
+                return
+            }
+            request("GET", path, null) { result ->
+                val done = getInflight.remove(key)
+                val callbacks = if (done == null) listOf(cb)
+                    else synchronized(done) { done.toList() }
+                callbacks.forEach { it(result) }
+            }
+            return
         }
         request("GET", path, null, cb)
     }
@@ -56,12 +74,12 @@ object Api {
                 val conn = URL(BASE + path)
                     .openConnection() as HttpURLConnection
                 conn.requestMethod = method
-                conn.connectTimeout = 6000
-                conn.readTimeout = 12000
+                conn.connectTimeout = 4000
+                conn.readTimeout = 9000
                 conn.setRequestProperty("Content-Type", "application/json")
                 conn.setRequestProperty("Accept-Encoding", "gzip")
                 conn.setRequestProperty("User-Agent",
-                    "NuvioPlayNativo/2.0.11 Android")
+                    "NuvioPlayNativo/2.0.14 Android")
                 if (token.isNotEmpty()) {
                     conn.setRequestProperty("Authorization", "Bearer $token")
                 }
@@ -89,8 +107,8 @@ object Api {
             }
             if (method == "GET" && result != null &&
                 path.startsWith("/api/catalog")) {
-                if (getCache.size > 80) getCache.clear()
-                getCache[token + "|" + path] =
+                if (getCache.size > 40) getCache.clear()
+                getCache[cacheScope + "|" + path] =
                     System.currentTimeMillis() to result
             }
             cb(result)
