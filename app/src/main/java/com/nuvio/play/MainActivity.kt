@@ -26,6 +26,7 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -35,6 +36,8 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
@@ -94,6 +97,17 @@ class MainActivity : AppCompatActivity() {
     private var fullscreenTitle: TextView? = null
     private var channelGridHolder: FrameLayout? = null
     private var loadingView: TextView? = null
+    // Controles filme/serie + aviso contagem do teste.
+    private var vodControls: LinearLayout? = null
+    private var vodSeek: SeekBar? = null
+    private var vodTimeNow: TextView? = null
+    private var vodTimeTotal: TextView? = null
+    private var vodPlayBtn: TextView? = null
+    private var vodCenterBtn: TextView? = null
+    private var vodSubsBtn: TextView? = null
+    private var vodScrubbing = false
+    private var expiryBanner: TextView? = null
+    private var expiryLoopRunning = false
 
     private var currentItem: Item? = null
     private var channelQueue: List<Item> = emptyList()
@@ -220,6 +234,8 @@ class MainActivity : AppCompatActivity() {
     // ---------- entrada (so ENTRAR, pelo MAC) ----------
     private fun showEntry(autoTry: Boolean) {
         entered = false
+        expiryLoopRunning = false
+        expiryBanner?.visibility = View.GONE
         stopPlayback()
         content.removeAllViews()
         val col = LinearLayout(this)
@@ -263,7 +279,9 @@ class MainActivity : AppCompatActivity() {
         macCard.gravity = Gravity.CENTER_HORIZONTAL
         macCard.background = bg(navy2, 12)
         macCard.setPadding(dp(20), dp(12), dp(20), dp(12))
-        val macTitle = text("Envie este MAC para ativar", 13f, silver)
+        val macTitle = text(
+            "Passe este código para quem te vendeu para ativar",
+            13f, silver)
         macTitle.gravity = Gravity.CENTER
         macCard.addView(macTitle)
         val macView = text(mac, 26f, Color.WHITE, true)
@@ -362,13 +380,15 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- catalogo (abas no topo, azul TV) ----------
     private val tabs = listOf(
-        "inicio" to "INÍCIO", "live" to "VIVO", "movie" to "FILMES",
+        "inicio" to "INÍCIO", "live" to "VIVO",
+        "rec" to "RECOMENDAÇÕES", "movie" to "FILMES",
         "series" to "SÉRIES", "kids" to "INFANTIL", "anime" to "ANIMES",
         "novelas" to "NOVELAS", "doramas" to "DORAMAS", "explorar" to "EXPLORAR"
     )
 
     private fun showCatalog(tab: String) {
         entered = true
+        startExpiryCountdown()
         currentTab = tab
         content.removeAllViews()
         val col = LinearLayout(this)
@@ -417,6 +437,7 @@ class MainActivity : AppCompatActivity() {
         when (tab) {
             "inicio" -> renderHome(body)
             "live" -> renderLive(body)
+            "rec" -> renderRecommendations(body)
             "movie", "series" -> renderVod(body, tab)
             "explorar" -> renderSearch(body)
             else -> renderTheme(body, tab)
@@ -456,6 +477,19 @@ class MainActivity : AppCompatActivity() {
             row.addView(card, lp)
         }
         col.addView(row)
+        val rowThemes = LinearLayout(this)
+        rowThemes.orientation = LinearLayout.HORIZONTAL
+        for ((label, tab) in listOf(
+                "RECOMENDAÇÕES" to "rec", "INFANTIL" to "kids",
+                "ANIMES" to "anime", "NOVELAS" to "novelas",
+                "DORAMAS" to "doramas")) {
+            val card = focusable(label, 15f) { showCatalog(tab) }
+            card.setPadding(dp(10), dp(22), dp(10), dp(22))
+            val lp = LinearLayout.LayoutParams(0, -2, 1f)
+            lp.setMargins(dp(6), dp(6), dp(6), dp(6))
+            rowThemes.addView(card, lp)
+        }
+        col.addView(rowThemes)
         val row2 = LinearLayout(this)
         row2.orientation = LinearLayout.HORIZONTAL
         row2.addView(focusable("MINHA CONTA", 16f) { showAccount() },
@@ -470,11 +504,74 @@ class MainActivity : AppCompatActivity() {
         val info = text(
             (if (clientName.isNotBlank()) "$clientName · " else "") +
             "MAC $mac" +
-            (if (expiresText.isNotBlank()) " · vence ${expiresText.take(10)}" else ""),
+            (if (expiryFormatted().isNotBlank())
+                " · vence ${expiryFormatted()}" else ""),
             13f, silver)
         info.setPadding(dp(8), dp(14), 0, 0)
         col.addView(info)
         body.addView(col, FrameLayout.LayoutParams(-1, -1))
+    }
+
+
+    // Recomendacoes igual ao site: destaques da lista +
+    // generos do historico do perfil, adulto nunca entra
+    // sem liberacao parental.
+    private fun renderRecommendations(body: FrameLayout) {
+        stopPlayback()
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.setPadding(dp(20), dp(8), dp(20), dp(8))
+        col.addView(text(
+            "Para você · destaques e parecidos com o que " +
+                "você assistiu", 18f, Color.WHITE, true))
+        val grid = RecyclerView(this)
+        grid.layoutManager = GridLayoutManager(this, 5)
+        col.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f))
+        body.addView(col, FrameLayout.LayoutParams(-1, -1))
+        val found = mutableListOf<Item>()
+        var pending = 2
+        fun finish() {
+            if (currentTab != "rec") return
+            val historyNames = historyEntries()
+                .map { it.optString("name").lowercase() }
+            fun score(item: Item): Int {
+                var value = 0
+                val cat = item.categoryName.lowercase()
+                if (Regex("destaque|top|popular|lançamento|" +
+                        "lancamento|tendência|tendencia|" +
+                        "recomend").containsMatchIn(cat)) {
+                    value += 55
+                }
+                if (item.cover.isNotBlank()) value += 10
+                if (historyNames.any {
+                        it.isNotBlank() &&
+                            item.name.lowercase().contains(
+                                it.take(12)) }) value += 30
+                return value
+            }
+            val items = synchronized(found) { found.toList() }
+                .filter { !it.adult || adultAllowed() }
+                .distinctBy { it.kind + ":" + it.id + ":" +
+                    it.name.lowercase() }
+                .sortedByDescending { score(it) }
+                .take(120)
+            if (items.isEmpty()) {
+                toast("Nada para recomendar agora")
+            }
+            grid.adapter = PosterAdapter(items) { openDetails(it) }
+        }
+        for (kind in listOf("movie", "series")) {
+            Api.get("/api/catalog?kind=$kind&mode=items" +
+                    "&limit=240&offset=0") { json ->
+                synchronized(found) {
+                    found.addAll(parseItems(json, kind))
+                }
+                runOnUiThread {
+                    pending--
+                    if (pending <= 0) finish()
+                }
+            }
+        }
     }
 
     // ---------- canais: categorias | lista | previa 16:9 ----------
@@ -516,7 +613,7 @@ class MainActivity : AppCompatActivity() {
 
         var allChannels: List<Item> = emptyList()
         fun showChannels(list: List<Item>) {
-            val visible = list.filter { !it.adult || adultUnlocked }
+            val visible = list.filter { !it.adult || adultAllowed() }
             channelQueue = visible
             chanList.adapter = ChannelAdapter(visible,
                 onFocus = { item -> previewChannel(item) },
@@ -532,7 +629,7 @@ class MainActivity : AppCompatActivity() {
 
         Api.get("/api/catalog?kind=live&mode=categories&counts=1") { catJson ->
             val cats = parseCategories(catJson)
-                .filter { adultUnlocked || !isAdultText(it.name) }
+                .filter { adultAllowed() || !isAdultText(it.name) }
             runOnUiThread {
                 if (currentTab != "live") return@runOnUiThread
                 val entries = listOf(Category("", "Todos", 0)) + cats
@@ -585,7 +682,7 @@ class MainActivity : AppCompatActivity() {
                     "&categoryId=" + Api.enc(categoryId) else ""
             Api.get(path) { json ->
                 val items = parseItems(json, kind)
-                    .filter { !it.adult || adultUnlocked }
+                    .filter { !it.adult || adultAllowed() }
                 runOnUiThread {
                     if (currentTab != kind) return@runOnUiThread
                     grid.adapter = PosterAdapter(items) { openDetails(it) }
@@ -594,7 +691,7 @@ class MainActivity : AppCompatActivity() {
         }
         Api.get("/api/catalog?kind=$kind&mode=categories&counts=1") { json ->
             val cats = parseCategories(json)
-                .filter { adultUnlocked || !isAdultText(it.name) }
+                .filter { adultAllowed() || !isAdultText(it.name) }
             runOnUiThread {
                 if (currentTab != kind) return@runOnUiThread
                 catList.adapter = CategoryAdapter(
@@ -779,7 +876,7 @@ class MainActivity : AppCompatActivity() {
             if (q.length < 2) { toast("Digite pelo menos 2 letras"); return@focusable }
             Api.get("/api/search?q=" + Api.enc(q)) { json ->
                 val items = parseItems(json, "movie")
-                    .filter { !it.adult || adultUnlocked }
+                    .filter { !it.adult || adultAllowed() }
                 runOnUiThread {
                     if (currentTab != "explorar") return@runOnUiThread
                     grid.adapter = PosterAdapter(items) {
@@ -798,7 +895,7 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- detalhes / episodios ----------
     private fun openDetails(item: Item) {
-        if (item.adult && !adultUnlocked) { askPin { openDetails(item) }; return }
+        if (item.adult && !adultAllowed()) { askPin { openDetails(item) }; return }
         val overlay = FrameLayout(this)
         overlay.setBackgroundColor(navy)
         overlay.isFocusable = true
@@ -876,6 +973,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun askPin(after: () -> Unit) {
+        if (currentProfileKids()) {
+            toast("Perfil infantil: adulto escondido.")
+            return
+        }
+        if (!parentalEnabled()) {
+            adultUnlocked = true
+            after()
+            return
+        }
         val input = EditText(this)
         input.inputType = InputType.TYPE_CLASS_NUMBER or
             InputType.TYPE_NUMBER_VARIATION_PASSWORD
@@ -976,17 +1082,304 @@ class MainActivity : AppCompatActivity() {
         channelGridHolder = null
     }
 
+    private fun expiryFormatted(): String {
+        val ms = expiryAtMs()
+        if (ms <= 0) return ""
+        val format = java.text.SimpleDateFormat(
+            "dd/MM/yyyy 'às' HH:mm", java.util.Locale("pt", "BR"))
+        format.timeZone =
+            java.util.TimeZone.getTimeZone("America/Bahia")
+        return format.format(java.util.Date(ms))
+    }
+
+// ---------- perfis / parental / historico ----------
+    private fun profiles(): MutableList<JSONObject> {
+        val out = mutableListOf<JSONObject>()
+        try {
+            val arr = org.json.JSONArray(
+                prefs().getString("profiles", "[]") ?: "[]")
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { out.add(it) }
+            }
+        } catch (e: Exception) { }
+        if (out.isEmpty()) {
+            out.add(JSONObject().put("name",
+                clientName.ifBlank { "Principal" })
+                .put("kids", false))
+            saveProfiles(out)
+        }
+        return out
+    }
+
+    private fun saveProfiles(list: List<JSONObject>) {
+        val arr = org.json.JSONArray()
+        list.forEach { arr.put(it) }
+        prefs().edit().putString("profiles", arr.toString()).apply()
+    }
+
+    private fun currentProfile(): JSONObject {
+        val list = profiles()
+        val name = prefs().getString("profile_current", "") ?: ""
+        return list.firstOrNull {
+            it.optString("name") == name
+        } ?: list[0]
+    }
+
+    private fun currentProfileKids(): Boolean =
+        currentProfile().optBoolean("kids")
+
+    private fun parentalEnabled(): Boolean =
+        prefs().getBoolean("parental_enabled", true)
+
+    private fun adultAllowed(): Boolean =
+        !currentProfileKids() &&
+            (!parentalEnabled() || adultUnlocked)
+
+    private fun historyKey(): String =
+        "history_" + currentProfile().optString("name").hashCode()
+
+    private fun recordHistory(item: Item) {
+        try {
+            val old = org.json.JSONArray(
+                prefs().getString(historyKey(), "[]") ?: "[]")
+            val arr = org.json.JSONArray()
+            arr.put(JSONObject()
+                .put("name", item.name)
+                .put("kind", item.kind)
+                .put("at", System.currentTimeMillis()))
+            var added = 1
+            for (i in 0 until old.length()) {
+                val entry = old.optJSONObject(i) ?: continue
+                if (entry.optString("name") == item.name) continue
+                if (added >= 50) break
+                arr.put(entry); added++
+            }
+            prefs().edit().putString(
+                historyKey(), arr.toString()).apply()
+        } catch (e: Exception) { }
+    }
+
+    private fun historyEntries(): List<JSONObject> {
+        val out = mutableListOf<JSONObject>()
+        try {
+            val arr = org.json.JSONArray(
+                prefs().getString(historyKey(), "[]") ?: "[]")
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { out.add(it) }
+            }
+        } catch (e: Exception) { }
+        return out
+    }
+
+    private fun accountSection(list: LinearLayout, title: String) {
+        val header = text(title, 19f, cyan, true)
+        header.setPadding(0, dp(20), 0, dp(8))
+        list.addView(header)
+    }
+
+    private fun addProfileDialog() {
+        if (profiles().size >= 6) {
+            toast("Limite de 6 perfis neste aparelho.")
+            return
+        }
+        val input = EditText(this)
+        input.hint = "Nome do perfil"
+        AlertDialog.Builder(this)
+            .setTitle("Adicionar perfil")
+            .setView(input)
+            .setPositiveButton("Salvar") { _, _ ->
+                val name = input.text.toString().trim()
+                if (name.isBlank()) {
+                    toast("Digite o nome do perfil.")
+                    return@setPositiveButton
+                }
+                val list = profiles()
+                if (list.any { it.optString("name") == name }) {
+                    toast("Já existe perfil com esse nome.")
+                    return@setPositiveButton
+                }
+                list.add(JSONObject().put("name", name)
+                    .put("kids", false))
+                saveProfiles(list)
+                prefs().edit().putString(
+                    "profile_current", name).apply()
+                adultUnlocked = false
+                closeOverlays(); showAccount()
+                toast("Perfil $name criado.")
+            }
+            .setNegativeButton("Cancelar", null).show()
+    }
+
     private fun showAccount() {
         val (_, list) = overlayPanel("Minha Conta")
-        list.addView(text("Cliente: " + clientName.ifBlank { "—" }, 17f))
+        val profile = currentProfile()
+        val profileName = profile.optString("name")
+
+        accountSection(list, "Quem está assistindo?")
+        for (entry in profiles()) {
+            val name = entry.optString("name")
+            val kids = entry.optBoolean("kids")
+            val mark = if (name == profileName) "● " else "○ "
+            list.addView(focusable(
+                mark + name + if (kids) " · Infantil" else "",
+                16f) {
+                prefs().edit().putString(
+                    "profile_current", name).apply()
+                adultUnlocked = false
+                closeOverlays(); showAccount()
+                toast("Assistindo como $name")
+            })
+        }
+        list.addView(focusable("+ Adicionar perfil", 16f) {
+            addProfileDialog()
+        })
+        list.addView(focusable(
+            if (profile.optBoolean("kids"))
+                "Perfil atual: Infantil (toque p/ normal)"
+            else "Perfil atual: Normal (toque p/ infantil)",
+            15f) {
+            val all = profiles()
+            all.forEach {
+                if (it.optString("name") == profileName) {
+                    it.put("kids", !it.optBoolean("kids"))
+                }
+            }
+            saveProfiles(all)
+            adultUnlocked = false
+            closeOverlays(); showAccount()
+        })
+        if (profiles().size > 1) {
+            list.addView(focusable("Remover perfil atual", 15f) {
+                AlertDialog.Builder(this)
+                    .setTitle("Remover perfil $profileName?")
+                    .setMessage("O histórico deste perfil " +
+                        "também será apagado.")
+                    .setPositiveButton("Remover") { _, _ ->
+                        prefs().edit().remove(historyKey()).apply()
+                        val all = profiles().filter {
+                            it.optString("name") != profileName
+                        }
+                        saveProfiles(all)
+                        prefs().edit().putString("profile_current",
+                            all.firstOrNull()
+                                ?.optString("name") ?: "").apply()
+                        closeOverlays(); showAccount()
+                    }
+                    .setNegativeButton("Cancelar", null).show()
+            })
+        }
+
+        accountSection(list, "Conta")
+        list.addView(text(
+            "Cliente: " + clientName.ifBlank { "—" }, 17f))
+        list.addView(text("Perfil: $profileName", 17f))
         list.addView(text("MAC: $mac", 17f))
-        list.addView(text("Servidor: " + serverLabel.ifBlank { "—" }, 17f, green))
-        if (expiresText.isNotBlank()) {
-            list.addView(text("Vence: ${expiresText.take(10)}", 17f))
+        list.addView(text("Servidor: " +
+            serverLabel.ifBlank { "—" }, 17f, green))
+        if (expiryFormatted().isNotBlank()) {
+            list.addView(text(
+                "Vence: ${expiryFormatted()}", 17f))
         }
         list.addView(focusable("Trocar Servidor", 16f) {
             closeOverlays(); showServers()
         })
+
+        accountSection(list, "Controle parental")
+        list.addView(text(
+            if (currentProfileKids())
+                "Perfil infantil: conteúdo adulto escondido."
+            else if (!parentalEnabled())
+                "Desligado: adulto sem PIN."
+            else if (adultUnlocked)
+                "Ligado: adulto desbloqueado nesta abertura."
+            else "Ligado: adulto pede PIN.",
+            15f, silver))
+        list.addView(focusable(
+            if (parentalEnabled())
+                "Desligar controle parental (PIN)"
+            else "Ligar controle parental", 16f) {
+            if (parentalEnabled()) {
+                askPin {
+                    prefs().edit().putBoolean(
+                        "parental_enabled", false).apply()
+                    closeOverlays(); showAccount()
+                    toast("Controle parental desligado.")
+                }
+            } else {
+                prefs().edit().putBoolean(
+                    "parental_enabled", true).apply()
+                adultUnlocked = false
+                closeOverlays(); showAccount()
+                toast("Controle parental ligado.")
+            }
+        })
+        list.addView(focusable("Desbloquear adulto com PIN", 16f) {
+            askPin {
+                closeOverlays(); showAccount()
+                toast("Adulto desbloqueado nesta abertura")
+            }
+        })
+        list.addView(focusable("Trocar PIN parental", 16f) {
+            val input = EditText(this)
+            input.inputType = InputType.TYPE_CLASS_NUMBER
+            input.hint = "Novo PIN"
+            AlertDialog.Builder(this)
+                .setTitle("Novo PIN parental")
+                .setView(input)
+                .setPositiveButton("Salvar") { _, _ ->
+                    val v = input.text.toString().trim()
+                    if (v.length >= 4) {
+                        prefs().edit().putString("pin", v).apply()
+                        toast("PIN salvo")
+                    } else toast("PIN precisa de 4 números")
+                }
+                .setNegativeButton("Cancelar", null).show()
+        })
+        list.addView(focusable("Bloquear adulto agora", 16f) {
+            adultUnlocked = false
+            closeOverlays(); showAccount()
+            toast("Adulto bloqueado.")
+        })
+
+        accountSection(list, "Histórico")
+        val history = historyEntries()
+        if (history.isEmpty()) {
+            list.addView(text(
+                "Nada assistido ainda neste perfil.",
+                15f, silver))
+        } else {
+            val format = java.text.SimpleDateFormat(
+                "dd/MM HH:mm", java.util.Locale("pt", "BR"))
+            format.timeZone =
+                java.util.TimeZone.getTimeZone("America/Bahia")
+            for (entry in history.take(30)) {
+                val kind = when (entry.optString("kind")) {
+                    "live" -> "Canal"
+                    "movie" -> "Filme"
+                    "episode", "series" -> "Série"
+                    else -> entry.optString("kind")
+                }
+                val whenText = format.format(
+                    java.util.Date(entry.optLong("at")))
+                list.addView(text(
+                    "• ${entry.optString("name")} · $kind · " +
+                        whenText, 15f, silver))
+            }
+            list.addView(focusable("Limpar histórico", 16f) {
+                AlertDialog.Builder(this)
+                    .setTitle("Limpar histórico?")
+                    .setMessage("Apaga o que $profileName " +
+                        "assistiu neste aparelho.")
+                    .setPositiveButton("Limpar") { _, _ ->
+                        prefs().edit().remove(historyKey()).apply()
+                        closeOverlays(); showAccount()
+                        toast("Histórico limpo.")
+                    }
+                    .setNegativeButton("Cancelar", null).show()
+            })
+        }
+
+        accountSection(list, "Sessão")
         list.addView(focusable("SAIR", 16f) {
             closeOverlays(); showEntry(autoTry = false)
         })
@@ -1042,6 +1435,12 @@ class MainActivity : AppCompatActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 handler.post { tryNextCandidate("erro") }
             }
+            override fun onTracksChanged(tracks: Tracks) {
+                handler.post { syncVodControls() }
+            }
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                handler.post { syncVodControls() }
+            }
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) {
                     reconnects = 0
@@ -1092,13 +1491,34 @@ class MainActivity : AppCompatActivity() {
             object : GestureDetector.SimpleOnGestureListener() {
                 override fun onDown(e: MotionEvent): Boolean = true
                 override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                    if (fullscreenHolder != null) showFullscreenTitle()
+                    if (fullscreenHolder != null) {
+                        val item = currentItem
+                        if (item != null && item.kind != "live") {
+                            // Toque no meio do filme pausa/continua.
+                            val w = target.width.coerceAtLeast(1)
+                            val h = target.height.coerceAtLeast(1)
+                            if (e.x > w * 0.22f && e.x < w * 0.78f &&
+                                e.y > h * 0.18f && e.y < h * 0.82f) {
+                                toggleVodPlayPause()
+                            } else {
+                                showFullscreenTitle()
+                                showVodControls()
+                            }
+                        } else showFullscreenTitle()
+                    }
                     return true
                 }
                 override fun onDoubleTap(e: MotionEvent): Boolean {
                     if (fullscreenHolder != null) {
-                        if (channelGridHolder != null) closeChannelGrid()
-                        else openChannelGrid()
+                        val item = currentItem
+                        if (item != null && item.kind != "live") {
+                            // Filme/serie: dois toques nao abrem
+                            // grade; mostram os controles.
+                            showFullscreenTitle()
+                            showVodControls()
+                        } else if (channelGridHolder != null) {
+                            closeChannelGrid()
+                        } else openChannelGrid()
                     } else {
                         currentItem?.let { openFullscreen(it) }
                     }
@@ -1147,6 +1567,9 @@ class MainActivity : AppCompatActivity() {
         holders.forEach { root.removeView(it) }
         fullscreenHolder = null
         fullscreenTitle = null
+        vodControls = null; vodSeek = null
+        vodTimeNow = null; vodTimeTotal = null
+        vodPlayBtn = null; vodCenterBtn = null; vodSubsBtn = null
         content.visibility = View.VISIBLE
         val preview = previewHolder
         if (preview != null && preview.parent != null &&
@@ -1241,15 +1664,319 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun previewChannel(item: Item) {
-        if (item.adult && !adultUnlocked) { askPin { previewChannel(item) }; return }
+        if (item.adult && !adultAllowed()) { askPin { previewChannel(item) }; return }
         val holder = previewHolder ?: return
         previewName?.text = item.name
         attachPlayerView(holder)
         playItem(item)
     }
 
+
+    // ---------- controles filme/serie ----------
+    // Pause no toque no meio (play fica), linha do tempo,
+    // -10s/+10s, play/pause e legendas (dono, 2026-12-19).
+    private fun vodTimeText(ms: Long): String {
+        val total = maxOf(0L, ms / 1000)
+        val h = total / 3600
+        val m = (total % 3600) / 60
+        val sec = total % 60
+        return if (h > 0) "%d:%02d:%02d".format(h, m, sec)
+               else "%d:%02d".format(m, sec)
+    }
+
+    private fun isVodPlaying(): Boolean {
+        val item = currentItem ?: return false
+        return item.kind != "live" && fullscreenHolder != null
+    }
+
+    private fun syncVodControls() {
+        if (!isVodPlaying()) return
+        val p = player ?: return
+        val paused = !p.isPlaying
+        vodPlayBtn?.text = if (paused) "▶" else "❚❚"
+        if (paused) {
+            vodCenterBtn?.text = "▶"
+            vodCenterBtn?.visibility = View.VISIBLE
+        }
+        val duration = p.duration
+        vodTimeTotal?.text =
+            if (duration > 0) vodTimeText(duration) else "0:00"
+        if (!vodScrubbing) {
+            vodTimeNow?.text = vodTimeText(p.currentPosition)
+            if (duration > 0) {
+                vodSeek?.progress =
+                    (p.currentPosition * 1000 / duration).toInt()
+            }
+        }
+        updateVodSubtitleButton()
+    }
+
+    private fun showVodControls() {
+        if (!isVodPlaying()) return
+        vodControls?.visibility = View.VISIBLE
+        syncVodControls()
+        handler.postDelayed({
+            val p = player
+            // Pausado: controles e play ficam na tela.
+            if (p != null && p.isPlaying) {
+                vodControls?.visibility = View.GONE
+            }
+        }, 5000)
+    }
+
+    private fun toggleVodPlayPause() {
+        val p = player ?: return
+        if (p.isPlaying) {
+            p.pause()
+            vodCenterBtn?.text = "❚❚"
+            vodCenterBtn?.visibility = View.VISIBLE
+            handler.postDelayed({ syncVodControls() }, 700)
+        } else {
+            p.play()
+            vodCenterBtn?.text = "▶"
+            vodCenterBtn?.visibility = View.VISIBLE
+            handler.postDelayed({
+                if (player?.isPlaying == true) {
+                    vodCenterBtn?.visibility = View.GONE
+                }
+            }, 650)
+        }
+        showFullscreenTitle()
+        showVodControls()
+        syncVodControls()
+    }
+
+    private fun seekVodBy(deltaMs: Long) {
+        val p = player ?: return
+        if (p.duration <= 0) return
+        p.seekTo((p.currentPosition + deltaMs)
+            .coerceIn(0L, maxOf(0L, p.duration - 1000)))
+        showVodControls()
+        syncVodControls()
+    }
+
+    private data class SubTrack(
+        val group: Tracks.Group, val index: Int,
+        val label: String, val selected: Boolean)
+
+    private fun vodSubtitleTracks(): List<SubTrack> {
+        val p = player ?: return emptyList()
+        val out = mutableListOf<SubTrack>()
+        for (group in p.currentTracks.groups) {
+            if (group.type != C.TRACK_TYPE_TEXT) continue
+            for (i in 0 until group.length) {
+                if (!group.isTrackSupported(i)) continue
+                val format = group.getTrackFormat(i)
+                out.add(SubTrack(group, i,
+                    format.label ?: format.language
+                        ?: "Legenda ${out.size + 1}",
+                    group.isTrackSelected(i)))
+            }
+        }
+        return out
+    }
+
+    private fun updateVodSubtitleButton() {
+        val btn = vodSubsBtn ?: return
+        val tracks = vodSubtitleTracks()
+        val active = tracks.firstOrNull { it.selected }
+        btn.text = when {
+            tracks.isEmpty() -> "CC Legendas"
+            active != null -> "CC ${active.label}"
+            else -> "CC Desligada"
+        }
+    }
+
+    private fun cycleVodSubtitles() {
+        val p = player ?: return
+        val tracks = vodSubtitleTracks()
+        if (tracks.isEmpty()) {
+            toast("Este filme não tem faixa de legenda.")
+            showVodControls()
+            return
+        }
+        val activeIndex = tracks.indexOfFirst { it.selected }
+        val next = activeIndex + 1
+        val builder = p.trackSelectionParameters.buildUpon()
+        if (next >= tracks.size) {
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            toast("Legendas desligadas.")
+        } else {
+            val track = tracks[next]
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(TrackSelectionOverride(
+                    track.group.mediaTrackGroup, track.index))
+            toast("Legenda: ${track.label}")
+        }
+        p.trackSelectionParameters = builder.build()
+        showVodControls()
+        handler.postDelayed({ syncVodControls() }, 300)
+    }
+
+    private fun buildVodControls(holder: FrameLayout) {
+        val center = text("▶", 38f, Color.WHITE, true)
+        center.gravity = Gravity.CENTER
+        center.background = bg(Color.argb(184, 4, 18, 46), 999,
+            Color.argb(217, 255, 255, 255))
+        center.isFocusable = true
+        center.isClickable = true
+        center.visibility = View.GONE
+        center.setOnClickListener { toggleVodPlayPause() }
+        vodCenterBtn = center
+        holder.addView(center, FrameLayout.LayoutParams(
+            dp(92), dp(92), Gravity.CENTER))
+
+        val bar = LinearLayout(this)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.gravity = Gravity.CENTER_VERTICAL
+        bar.setPadding(dp(14), dp(10), dp(14), dp(12))
+        bar.setBackgroundColor(Color.argb(190, 4, 18, 46))
+        bar.addView(focusable("⏪ 10s", 14f) { seekVodBy(-10000) })
+        val playBtn = focusable("❚❚", 18f) { toggleVodPlayPause() }
+        vodPlayBtn = playBtn
+        bar.addView(playBtn)
+        bar.addView(focusable("10s ⏩", 14f) { seekVodBy(10000) })
+        val now = text("0:00", 14f, silver, true)
+        now.gravity = Gravity.CENTER
+        vodTimeNow = now
+        bar.addView(now, LinearLayout.LayoutParams(dp(58), -2))
+        val seek = SeekBar(this)
+        seek.max = 1000
+        seek.isFocusable = true
+        vodSeek = seek
+        seek.setOnSeekBarChangeListener(
+            object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(
+                    bar2: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    val p = player ?: return
+                    if (p.duration > 0) {
+                        vodTimeNow?.text = vodTimeText(
+                            progress.toLong() * p.duration / 1000)
+                    }
+                }
+                override fun onStartTrackingTouch(bar2: SeekBar?) {
+                    vodScrubbing = true
+                }
+                override fun onStopTrackingTouch(bar2: SeekBar?) {
+                    val p = player
+                    if (p != null && p.duration > 0 && bar2 != null) {
+                        p.seekTo((bar2.progress.toLong() *
+                            p.duration / 1000).coerceIn(
+                            0L, maxOf(0L, p.duration - 1000)))
+                    }
+                    vodScrubbing = false
+                    showVodControls()
+                    syncVodControls()
+                }
+            })
+        bar.addView(seek, LinearLayout.LayoutParams(0, -2, 1f))
+        val total = text("0:00", 14f, silver, true)
+        total.gravity = Gravity.CENTER
+        vodTimeTotal = total
+        bar.addView(total, LinearLayout.LayoutParams(dp(58), -2))
+        val subs = focusable("CC Legendas", 14f) {
+            cycleVodSubtitles()
+        }
+        vodSubsBtn = subs
+        bar.addView(subs)
+        vodControls = bar
+        holder.addView(bar, FrameLayout.LayoutParams(
+            -1, -2, Gravity.BOTTOM))
+        showVodControls()
+    }
+
+    // ---------- aviso contagem do teste ----------
+    // Ao entrar, horas para vencer contando: aparece 5s,
+    // some e volta a cada 1 minuto (dono, 2026-12-19).
+    private fun expiryAtMs(): Long {
+        val raw = expiresText.trim()
+        if (raw.isBlank()) return 0L
+        raw.toLongOrNull()?.let {
+            return if (it < 100000000000L) it * 1000 else it
+        }
+        val patterns = listOf(
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd")
+        for (pattern in patterns) {
+            try {
+                val format = java.text.SimpleDateFormat(
+                    pattern, java.util.Locale.US)
+                format.timeZone =
+                    java.util.TimeZone.getTimeZone("America/Bahia")
+                val parsed = format.parse(raw)
+                if (parsed != null) return parsed.time
+            } catch (e: Exception) { }
+        }
+        return 0L
+    }
+
+    private fun startExpiryCountdown() {
+        if (expiryLoopRunning) return
+        expiryLoopRunning = true
+        fun cycle() {
+            if (!entered || !expiryLoopRunning) {
+                expiryLoopRunning = false
+                expiryBanner?.visibility = View.GONE
+                return
+            }
+            val left = expiryAtMs() - System.currentTimeMillis()
+            if (left <= 0 || left > 24L * 60 * 60 * 1000) {
+                expiryBanner?.visibility = View.GONE
+                handler.postDelayed({ cycle() }, 60000)
+                return
+            }
+            var banner = expiryBanner
+            if (banner == null) {
+                banner = text("", 16f, Color.WHITE, true)
+                banner.gravity = Gravity.CENTER
+                banner.setPadding(dp(16), dp(10), dp(16), dp(10))
+                banner.background = bg(
+                    Color.argb(220, 10, 33, 72), 999, cyan)
+                banner.isFocusable = false
+                banner.isClickable = false
+                expiryBanner = banner
+                root.addView(banner, FrameLayout.LayoutParams(
+                    -2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+            }
+            // Traz para frente (catalogo/player) sem roubar foco.
+            (banner.parent as? ViewGroup)?.removeView(banner)
+            root.addView(banner, FrameLayout.LayoutParams(
+                -2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+            val shownAt = System.currentTimeMillis()
+            fun tick() {
+                if (!entered || !expiryLoopRunning) {
+                    banner.visibility = View.GONE
+                    return
+                }
+                val remaining =
+                    expiryAtMs() - System.currentTimeMillis()
+                if (remaining <= 0) {
+                    banner.visibility = View.GONE
+                    handler.postDelayed({ cycle() }, 60000)
+                    return
+                }
+                val totalSec = (remaining + 999) / 1000
+                banner.text = "Seu teste vence em %dh%02dm%02ds"
+                    .format(totalSec / 3600,
+                        (totalSec % 3600) / 60, totalSec % 60)
+                banner.visibility = View.VISIBLE
+                if (System.currentTimeMillis() - shownAt < 5000) {
+                    handler.postDelayed({ tick() }, 1000)
+                } else {
+                    banner.visibility = View.GONE
+                    handler.postDelayed({ cycle() }, 55000)
+                }
+            }
+            tick()
+        }
+        cycle()
+    }
+
     private fun openFullscreen(item: Item) {
-        if (item.adult && !adultUnlocked) { askPin { openFullscreen(item) }; return }
+        if (item.adult && !adultAllowed()) { askPin { openFullscreen(item) }; return }
         if (fullscreenHolder != null) {
             // Ja esta em tela cheia: nunca empilhar outra (a de
             // baixo, sem o player, virava a tela preta ao voltar).
@@ -1286,19 +2013,26 @@ class MainActivity : AppCompatActivity() {
                 .putString(key + "_name", item.name).apply()
             toast(if (now) "Favoritado" else "Removido dos favoritos")
         }
-        holder.addView(fav, FrameLayout.LayoutParams(
-            -2, -2, Gravity.BOTTOM or Gravity.START))
+        val favParams = FrameLayout.LayoutParams(
+            -2, -2, Gravity.BOTTOM or Gravity.START)
+        if (item.kind != "live") favParams.bottomMargin = dp(76)
+        holder.addView(fav, favParams)
         // Voltar sempre visivel no dedo (filmes, series e
         // canais), alem do arrasto e do gesto do Android.
         val back = focusable("‹ Voltar", 14f) { exitFullscreen() }
-        holder.addView(back, FrameLayout.LayoutParams(
-            -2, -2, Gravity.BOTTOM or Gravity.END))
+        val backParams = FrameLayout.LayoutParams(
+            -2, -2, Gravity.BOTTOM or Gravity.END)
+        if (item.kind != "live") backParams.bottomMargin = dp(76)
+        holder.addView(back, backParams)
         root.addView(holder, FrameLayout.LayoutParams(-1, -1))
+        if (item.kind != "live") buildVodControls(holder)
+        expiryBanner?.bringToFront()
         holder.requestFocus()
         handler.postDelayed({ fullscreenTitle?.visibility = View.GONE }, 4000)
     }
 
     private fun playItem(item: Item) {
+        recordHistory(item)
         currentItem = item
         wantPlay = true
         reconnects = 0
@@ -1428,6 +2162,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Vigia anti-travamento a cada segundo. */
     private fun watchdog() {
+        syncVodControls()
         val p = player
         if (p != null && wantPlay) {
             when (p.playbackState) {
@@ -1562,11 +2297,15 @@ class MainActivity : AppCompatActivity() {
                 player?.pause(); return true
             }
             KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                player?.let { it.seekTo(it.currentPosition + 30000) }
+                if (isVodPlaying()) seekVodBy(30000)
+                else player?.let {
+                    it.seekTo(it.currentPosition + 30000)
+                }
                 return true
             }
             KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                player?.let {
+                if (isVodPlaying()) seekVodBy(-30000)
+                else player?.let {
                     it.seekTo(maxOf(0L, it.currentPosition - 30000))
                 }
                 return true
@@ -1579,9 +2318,12 @@ class MainActivity : AppCompatActivity() {
             }
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY,
             KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                val p = player
-                if (p != null) {
-                    if (p.isPlaying) p.pause() else p.play()
+                if (isVodPlaying()) toggleVodPlayPause()
+                else {
+                    val p = player
+                    if (p != null) {
+                        if (p.isPlaying) p.pause() else p.play()
+                    }
                 }
                 return true
             }
@@ -1590,6 +2332,11 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
             KeyEvent.KEYCODE_DPAD_UP -> {
+                if (inFullscreen && isVodPlaying()) {
+                    showVodControls()
+                    vodPlayBtn?.requestFocus()
+                    return true
+                }
                 if (inFullscreen) { zap(1); return true }
                 val focus = currentFocus
                 when {
@@ -1616,6 +2363,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> {
+                if (inFullscreen && isVodPlaying()) {
+                    showVodControls()
+                    vodSeek?.requestFocus()
+                    return true
+                }
                 if (inFullscreen) { zap(-1); return true }
                 val focus = currentFocus
                 when {
@@ -1636,6 +2388,12 @@ class MainActivity : AppCompatActivity() {
             }
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
                 val focus = currentFocus
+                if (inFullscreen && isVodPlaying() &&
+                    !isDescendant(focus, vodControls)) {
+                    seekVodBy(if (keyCode ==
+                        KeyEvent.KEYCODE_DPAD_RIGHT) 10000 else -10000)
+                    return true
+                }
                 val row = when {
                     isDescendant(focus, tabBar) -> tabBar
                     isDescendant(focus, topBar) -> topBar
@@ -1653,7 +2411,13 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
-                if (inFullscreen) {
+                if (inFullscreen && isVodPlaying() &&
+                    !isDescendant(currentFocus, vodControls) &&
+                    currentFocus !== vodCenterBtn) {
+                    toggleVodPlayPause()
+                    return true
+                }
+                if (inFullscreen && !isVodPlaying()) {
                     fullscreenTitle?.visibility = View.VISIBLE
                     handler.postDelayed(
                         { fullscreenTitle?.visibility = View.GONE }, 3000)
