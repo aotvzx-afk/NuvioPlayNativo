@@ -13,7 +13,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -26,6 +28,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -89,6 +92,7 @@ class MainActivity : AppCompatActivity() {
     private var previewName: TextView? = null
     private var fullscreenHolder: FrameLayout? = null
     private var fullscreenTitle: TextView? = null
+    private var channelGridHolder: FrameLayout? = null
     private var loadingView: TextView? = null
 
     private var currentItem: Item? = null
@@ -174,6 +178,15 @@ class MainActivity : AppCompatActivity() {
         content = FrameLayout(this)
         root.addView(content, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
+        // Gesto de voltar do Android (arrastar da borda) nao passa
+        // pelo KEYCODE_BACK: sem isto ele fechava a tela e sobrava
+        // a superficie preta do player (bug relatado em 19/12).
+        onBackPressedDispatcher.addCallback(this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    handleBackNavigation()
+                }
+            })
         showEntry(autoTry = true)
         handler.postDelayed({ watchdog() }, 1000)
     }
@@ -481,11 +494,14 @@ class MainActivity : AppCompatActivity() {
         previewHolder!!.isFocusable = true
         previewHolder!!.isClickable = true
         previewHolder!!.setOnClickListener {
+            // OK do controle remoto amplia. No dedo, ampliar e
+            // com dois toques (gesto abaixo consome o toque).
             currentItem?.let { openFullscreen(it) }
         }
+        installPlayerGestures(previewHolder!!)
         previewName = text("Toque num canal", 16f, Color.WHITE, true)
         previewName!!.setPadding(dp(8), dp(8), dp(8), dp(4))
-        val hint = text("Um toque: prévia · OK de novo: tela cheia", 12f, silver)
+        val hint = text("Um toque: prévia · Dois toques: tela cheia", 12f, silver)
         hint.setPadding(dp(8), 0, dp(8), dp(8))
         // Previa quadrada 16:9 pela largura da coluna.
         previewCol.addView(previewHolder,
@@ -951,10 +967,13 @@ class MainActivity : AppCompatActivity() {
         val toRemove = mutableListOf<View>()
         for (i in 0 until root.childCount) {
             val v = root.getChildAt(i)
-            if (v.tag == "overlay" || v.tag == "fullscreen") toRemove.add(v)
+            if (v.tag == "overlay" || v.tag == "fullscreen" ||
+                v.tag == "channel-grid") toRemove.add(v)
         }
         toRemove.forEach { root.removeView(it) }
         fullscreenHolder = null
+        fullscreenTitle = null
+        channelGridHolder = null
     }
 
     private fun showAccount() {
@@ -1046,6 +1065,7 @@ class MainActivity : AppCompatActivity() {
             view.useController = false
             view.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
             playerView = view
+            installPlayerGestures(view)
         }
         (view.parent as? ViewGroup)?.removeView(view)
         view.player = p
@@ -1058,6 +1078,168 @@ class MainActivity : AppCompatActivity() {
         holder.addView(loadingView, FrameLayout.LayoutParams(-1, -1))
     }
 
+
+    // ---------- gestos do dedo (celular/tablet) ----------
+    // Previa: dois toques ampliam sem recarregar.
+    // Tela cheia: arrastar para a esquerda volta para a grade
+    // (sem tela preta) e dois toques abrem a grade de canais
+    // por cima, para trocar de canal sem sair da tela cheia.
+    private fun installPlayerGestures(target: View) {
+        var downX = 0f
+        var downY = 0f
+        var swiped = false
+        val detector = GestureDetector(this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent): Boolean = true
+                override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                    if (fullscreenHolder != null) showFullscreenTitle()
+                    return true
+                }
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    if (fullscreenHolder != null) {
+                        if (channelGridHolder != null) closeChannelGrid()
+                        else openChannelGrid()
+                    } else {
+                        currentItem?.let { openFullscreen(it) }
+                    }
+                    return true
+                }
+            })
+        target.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x; downY = event.y; swiped = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.x - downX
+                    val dy = event.y - downY
+                    if (!swiped && fullscreenHolder != null &&
+                        dx < -dp(90) && kotlin.math.abs(dx) >
+                        kotlin.math.abs(dy) * 1.5f) {
+                        swiped = true
+                        if (channelGridHolder != null) closeChannelGrid()
+                        else exitFullscreen()
+                    }
+                }
+            }
+            detector.onTouchEvent(event)
+            true
+        }
+    }
+
+    private fun showFullscreenTitle() {
+        fullscreenTitle?.visibility = View.VISIBLE
+        handler.postDelayed(
+            { fullscreenTitle?.visibility = View.GONE }, 3000)
+    }
+
+    /** Sai da tela cheia voltando para a previa/grade, sem
+     *  recarregar o canal e sem deixar tela preta: remove
+     *  TODAS as telas cheias empilhadas (uma escondida sem o
+     *  player era a tela preta) e readota o mesmo player. */
+    private fun exitFullscreen() {
+        closeChannelGrid()
+        val holders = mutableListOf<View>()
+        for (i in 0 until root.childCount) {
+            val v = root.getChildAt(i)
+            if (v.tag == "fullscreen") holders.add(v)
+        }
+        holders.forEach { root.removeView(it) }
+        fullscreenHolder = null
+        fullscreenTitle = null
+        content.visibility = View.VISIBLE
+        val preview = previewHolder
+        if (preview != null && preview.parent != null &&
+            currentTab == "live") {
+            attachPlayerView(preview)
+            preview.requestFocus()
+        } else if (entered && currentTab == "live") {
+            // Previa antiga fora da tela: remonta a grade de
+            // canais em vez de mostrar o fundo vazio/preto.
+            showCatalog("live")
+        } else {
+            stopPlayback()
+        }
+    }
+
+    private fun closeChannelGrid() {
+        channelGridHolder?.let { root.removeView(it) }
+        channelGridHolder = null
+        fullscreenHolder?.requestFocus()
+    }
+
+    /** Grade de canais por cima da tela cheia (dois toques).
+     *  Tocar num canal troca na hora, sem sair da tela cheia. */
+    private fun openChannelGrid() {
+        if (channelGridHolder != null) return
+        val item = currentItem
+        if (item == null || item.kind != "live" ||
+            channelQueue.isEmpty()) {
+            showFullscreenTitle()
+            return
+        }
+        val holder = FrameLayout(this)
+        holder.tag = "channel-grid"
+        holder.setBackgroundColor(Color.argb(225, 4, 18, 46))
+        holder.isFocusable = true
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.setPadding(dp(20), dp(14), dp(20), dp(14))
+        val title = text("Canais · toque para trocar · " +
+            "arraste para a esquerda para fechar", 17f, Color.WHITE, true)
+        title.setPadding(0, 0, 0, dp(10))
+        col.addView(title)
+        val grid = RecyclerView(this)
+        grid.layoutManager = GridLayoutManager(this, 3)
+        grid.adapter = ChannelAdapter(channelQueue,
+            onFocus = {},
+            onClick = { next ->
+                closeChannelGrid()
+                fullscreenTitle?.text = next.name
+                showFullscreenTitle()
+                if (next.ref != currentItem?.ref) playItem(next)
+            })
+        col.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f))
+        holder.addView(col, FrameLayout.LayoutParams(-1, -1))
+        // Arrastar para a esquerda na grade fecha a grade.
+        var downX = 0f
+        var downY = 0f
+        holder.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x; downY = event.y
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.x - downX
+                    val dy = event.y - downY
+                    if (dx < -dp(90) && kotlin.math.abs(dx) >
+                        kotlin.math.abs(dy) * 1.5f) closeChannelGrid()
+                }
+            }
+            false
+        }
+        // A grade tambem observa o arrasto (sem roubar a rolagem).
+        grid.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x; downY = event.y
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.x - downX
+                    val dy = event.y - downY
+                    if (dx < -dp(90) && kotlin.math.abs(dx) >
+                        kotlin.math.abs(dy) * 1.5f) closeChannelGrid()
+                }
+            }
+            false
+        }
+        channelGridHolder = holder
+        root.addView(holder, FrameLayout.LayoutParams(-1, -1))
+        holder.requestFocus()
+        val at = channelQueue.indexOfFirst { it.ref == item.ref }
+        if (at >= 0) grid.scrollToPosition(at)
+    }
+
     private fun previewChannel(item: Item) {
         if (item.adult && !adultUnlocked) { askPin { previewChannel(item) }; return }
         val holder = previewHolder ?: return
@@ -1068,6 +1250,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun openFullscreen(item: Item) {
         if (item.adult && !adultUnlocked) { askPin { openFullscreen(item) }; return }
+        if (fullscreenHolder != null) {
+            // Ja esta em tela cheia: nunca empilhar outra (a de
+            // baixo, sem o player, virava a tela preta ao voltar).
+            if (currentItem?.ref != item.ref) {
+                fullscreenTitle?.text = item.name
+                playItem(item)
+            }
+            showFullscreenTitle()
+            return
+        }
         if (currentItem?.ref != item.ref || !wantPlay) {
             // Toca primeiro na previa logica; a tela cheia adota o
             // mesmo player, sem recarregar o canal.
@@ -1078,6 +1270,7 @@ class MainActivity : AppCompatActivity() {
         holder.tag = "fullscreen"
         holder.isFocusable = true
         fullscreenHolder = holder
+        installPlayerGestures(holder)
         attachPlayerView(holder)
         fullscreenTitle = text(item.name, 18f, Color.WHITE, true)
         fullscreenTitle!!.setPadding(dp(18), dp(14), dp(18), dp(14))
@@ -1273,8 +1466,7 @@ class MainActivity : AppCompatActivity() {
         val next = channelQueue[(idx + delta + channelQueue.size) %
             channelQueue.size]
         fullscreenTitle?.text = next.name
-        fullscreenTitle?.visibility = View.VISIBLE
-        handler.postDelayed({ fullscreenTitle?.visibility = View.GONE }, 3000)
+        showFullscreenTitle()
         playItem(next)
     }
 
@@ -1302,6 +1494,37 @@ class MainActivity : AppCompatActivity() {
             kotlin.math.abs(loc[0] + it.width / 2 - cx)
         } ?: items[0]
         return best.requestFocus()
+    }
+
+
+    /** Voltar uma tela por vez: grade de canais, tela cheia,
+     *  overlay, aba, entrada, sair. Vale para o botao Voltar
+     *  do controle E para o gesto de voltar do Android. */
+    private fun handleBackNavigation() {
+        if (channelGridHolder != null) {
+            closeChannelGrid()
+            return
+        }
+        if (fullscreenHolder != null) {
+            exitFullscreen()
+            return
+        }
+        for (i in root.childCount - 1 downTo 0) {
+            val v = root.getChildAt(i)
+            if (v.tag == "overlay") {
+                root.removeView(v)
+                return
+            }
+        }
+        if (entered && currentTab != "inicio") {
+            showCatalog("inicio")
+            return
+        }
+        if (entered) {
+            showEntry(autoTry = false)
+            return
+        }
+        confirmExit()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -1356,36 +1579,7 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
             KeyEvent.KEYCODE_BACK -> {
-                if (inFullscreen) {
-                    // Volta para a previa sem recarregar o canal.
-                    val holder = fullscreenHolder!!
-                    root.removeView(holder)
-                    fullscreenHolder = null
-                    val preview = previewHolder
-                    if (preview != null && currentTab == "live") {
-                        attachPlayerView(preview)
-                    } else {
-                        stopPlayback()
-                    }
-                    return true
-                }
-                // Fecha overlay aberto, uma tela por vez.
-                for (i in root.childCount - 1 downTo 0) {
-                    val v = root.getChildAt(i)
-                    if (v.tag == "overlay") {
-                        root.removeView(v)
-                        return true
-                    }
-                }
-                if (entered && currentTab != "inicio") {
-                    showCatalog("inicio")
-                    return true
-                }
-                if (entered) {
-                    showEntry(autoTry = false)
-                    return true
-                }
-                confirmExit()
+                handleBackNavigation()
                 return true
             }
             KeyEvent.KEYCODE_DPAD_UP -> {
