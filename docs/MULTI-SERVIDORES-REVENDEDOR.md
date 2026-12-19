@@ -45,3 +45,12 @@ dono vê servidores sem credenciais. Suíte focada 67/67.
 
 `20261219-pulse1` / MSX `1.3.6`; backup em
 `backup-20261219-pre-multi-servidores/` com `REVERTER.md`.
+
+## Orientação automática das áreas
+
+`20261219-multi-servidores2` / MSX `1.3.8` / APK **2.0.15**
+(run 50554098368): só Área do dono e Área do revendedor no
+celular entram em pé/portrait automaticamente (ponte
+`NuvioOrientation` no APK, `screen.orientation` no navegador),
+para mexer/adicionar lista. Sair volta horizontal travado do
+cliente. TV/MSX não gira. Sem botão girar.
