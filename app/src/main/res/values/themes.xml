@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.NuvioPlay" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#04122E</item>
+        <item name="android:colorAccent">#22D3EE</item>
+        <item name="android:navigationBarColor">#04122E</item>
+        <item name="android:statusBarColor">#04122E</item>
+    </style>
+</resources>
