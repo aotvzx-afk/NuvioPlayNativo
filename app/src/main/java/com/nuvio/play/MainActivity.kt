@@ -158,7 +158,7 @@ class MainActivity : AppCompatActivity() {
         ThreadPoolExecutor.DiscardOldestPolicy())
     private val imageInflight =
         ConcurrentHashMap<String,
-            MutableList<WeakReference<ImageView>>>()
+            Pair<Long, MutableList<WeakReference<ImageView>>>>()
     private val imageFailures = ConcurrentHashMap<String, Long>()
 
     // ---------- utilidades de tela ----------
@@ -541,7 +541,8 @@ class MainActivity : AppCompatActivity() {
         rv.setHasFixedSize(true)
         rv.itemAnimator = null
         rv.setItemViewCacheSize(12)
-        rv.layoutManager?.setInitialPrefetchItemCount(12)
+        (rv.layoutManager as? LinearLayoutManager)
+            ?.setInitialPrefetchItemCount(12)
     }
 
     private fun prefetchCovers(items: List<Item>, width: Int,
