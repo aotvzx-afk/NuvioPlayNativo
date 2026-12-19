@@ -902,6 +902,7 @@ class MainActivity : AppCompatActivity() {
         var exhausted = false
         var categoryId = ""
         var categoriesShown = false
+        lateinit var loadItems: (String) -> Unit
         fun loadPage() {
             if (loading || exhausted) return
             loading = true
@@ -945,7 +946,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        fun loadItems(catId: String) {
+        loadItems = { catId: String ->
             generation++
             categoryId = catId
             offset = 0
