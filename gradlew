@@ -1,7 +1,12 @@
-#!/bin/sh
+#!/bin/bash
 # Wrapper: roda o Gradle de verdade e, se falhar, publica as linhas
 # de erro como anotacoes do Actions (o log completo exige admin).
 DIR=$(dirname "$0")
+# Restaura binarios .b64 (icones/wrapper) e remove os .b64: dentro de
+# res/ eles quebram o mergeDebugResources ("must end with .xml or .png").
+find "$DIR" -name '*.b64' -print0 | while IFS= read -r -d '' f; do
+  base64 -d "$f" > "${f%.b64}" && rm -f "$f"
+done
 LOG=$(mktemp)
 sh "$DIR/gradlew-real" "$@" > "$LOG" 2>&1
 CODE=$?
