@@ -58,7 +58,8 @@ class SiteActivity : AppCompatActivity() {
         @JavascriptInterface
         fun open(id: String): Boolean {
             val clean = id.lowercase()
-            if (clean != "youtube" && clean != "spotify") {
+            if (clean != "youtube" && clean != "spotify" &&
+                clean != "xvideos") {
                 return false
             }
             runOnUiThread { openOfficialInternal(clean) }
@@ -92,6 +93,9 @@ class SiteActivity : AppCompatActivity() {
         id: String, query: String = ""
     ): String {
         val cleanQuery = query.trim().take(120)
+        if (id == "xvideos") {
+            return "https://www.xvideos.com/"
+        }
         if (cleanQuery.isEmpty()) {
             return if (id == "youtube") {
                 "https://www.youtube.com/"
@@ -122,7 +126,8 @@ class SiteActivity : AppCompatActivity() {
         val h = (host ?: "").lowercase()
         return h == "youtube.com" || h.endsWith(".youtube.com") ||
             h == "youtu.be" || h == "spotify.com" ||
-            h.endsWith(".spotify.com")
+            h.endsWith(".spotify.com") ||
+            h == "xvideos.com" || h.endsWith(".xvideos.com")
     }
 
     private fun configureOfficialWeb(view: WebView) {
@@ -234,7 +239,11 @@ class SiteActivity : AppCompatActivity() {
     }
 
     private fun openOfficialInternal(id: String, query: String = "") {
-        val title = if (id == "youtube") "YouTube" else "Spotify"
+        val title = when (id) {
+            "youtube" -> "YouTube"
+            "xvideos" -> "XVideos"
+            else -> "Spotify"
+        }
         var panel = officialPanel
         var view = officialWeb
         if (panel == null || view == null) {
@@ -555,7 +564,7 @@ class SiteActivity : AppCompatActivity() {
         settings.displayZoomControls = false
         settings.textZoom = 100
         settings.userAgentString =
-            settings.userAgentString + " NuvioPlayAPK/2.0.20"
+            settings.userAgentString + " NuvioPlayAPK/2.0.22"
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance()
             .setAcceptThirdPartyCookies(web, true)
@@ -578,8 +587,11 @@ class SiteActivity : AppCompatActivity() {
                         // Nunca entregar ao app instalado:
                         // abre na area interna do Nuvio.
                         openOfficialInternal(
-                            if (host.contains("spotify"))
-                                "spotify" else "youtube")
+                            when {
+                                host.contains("spotify") -> "spotify"
+                                host.contains("xvideos") -> "xvideos"
+                                else -> "youtube"
+                            })
                         return true
                     }
                     if (url.contains("wa.me") ||
