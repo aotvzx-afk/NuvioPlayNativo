@@ -38,7 +38,7 @@ sair do aplicativo.
   27/27 e suíte 1379/1379 excluindo apenas o arquivo de rede
   `cc-tempo-real-filme`, que trava aguardando rede.
 - Web/MSX publicados e conferidos ao vivo.
-- APK 2.0.21 precisa compilar no GitHub Actions e da
-  aprovação do dono antes de hospedar/compartilhar; ao
-  aprovar, excluir o 2.0.20 hospedado. Confirmação no
-  aparelho: tocar nos dois ícones e voltar para a rádio.
+- APK 2.0.21 aprovado pelo dono e hospedado em
+  2026-12-20 (link /baixar?v=2.0.21); publicar excluiu o
+  2.0.20 hospedado. Confirmação no aparelho: instalar por
+  cima, tocar nos dois ícones e voltar para a rádio.
