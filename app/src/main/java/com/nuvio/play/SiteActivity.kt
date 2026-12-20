@@ -20,7 +20,9 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
@@ -42,6 +44,221 @@ class SiteActivity : AppCompatActivity() {
     // Area do dono/revendedor no celular: em pe automatico;
     // cliente sempre horizontal travado (dono, 2026-12-19).
     private var panelPortrait = false
+    // YouTube/Spotify dentro da area do Nuvio Play (dono,
+    // 2026-12-20): segunda WebView interna sobre o app.
+    // Nunca ACTION_VIEW para youtube/spotify: o Android nao
+    // entrega ao aplicativo instalado nem ao navegador.
+    private var officialWeb: WebView? = null
+    private var officialPanel: LinearLayout? = null
+    private var officialTitle: TextView? = null
+
+    inner class OfficialAppsBridge {
+        @JavascriptInterface
+        fun open(id: String): Boolean {
+            val clean = id.lowercase()
+            if (clean != "youtube" && clean != "spotify") {
+                return false
+            }
+            runOnUiThread { openOfficialInternal(clean) }
+            return true
+        }
+
+        @JavascriptInterface
+        fun close() {
+            runOnUiThread { closeOfficialInternal() }
+        }
+    }
+
+    private fun officialUrl(id: String): String =
+        if (id == "youtube") "https://www.youtube.com/"
+        else "https://open.spotify.com/"
+
+    private fun isOfficialHost(host: String?): Boolean {
+        val h = (host ?: "").lowercase()
+        return h == "youtube.com" || h.endsWith(".youtube.com") ||
+            h == "youtu.be" || h == "spotify.com" ||
+            h.endsWith(".spotify.com")
+    }
+
+    private fun configureOfficialWeb(view: WebView) {
+        val settings = view.settings
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.databaseEnabled = true
+        settings.mediaPlaybackRequiresUserGesture = false
+        settings.mixedContentMode =
+            WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        settings.cacheMode = WebSettings.LOAD_DEFAULT
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+        settings.setSupportZoom(true)
+        settings.builtInZoomControls = true
+        settings.displayZoomControls = false
+        settings.textZoom = 100
+        // Sem marcador de WebView/app: e a pagina oficial
+        // rodando na area interna, nao um cliente proprio.
+        settings.userAgentString = settings.userAgentString
+            .replace("; wv", "")
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance()
+            .setAcceptThirdPartyCookies(view, true)
+        view.setBackgroundColor(Color.parseColor("#04122E"))
+        view.isFocusable = true
+        view.isFocusableInTouchMode = true
+        view.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView, request: WebResourceRequest
+            ): Boolean {
+                val uri = request.url
+                val scheme = (uri.scheme ?: "").lowercase()
+                if (scheme == "http" || scheme == "https") {
+                    // Tudo fica dentro da area interna,
+                    // inclusive login oficial e links da
+                    // pagina. Nada vira Intent externo.
+                    return false
+                }
+                if (scheme == "intent") {
+                    // Pagina oficial tentando chamar o app
+                    // instalado: usa so o fallback https
+                    // oficial, dentro da mesma WebView.
+                    val fallback = try {
+                        Intent.parseUri(uri.toString(), 0)
+                            .getStringExtra(
+                                "browser_fallback_url")
+                    } catch (e: Exception) { null }
+                    val fallbackUri = fallback?.let {
+                        try { Uri.parse(it) }
+                        catch (e: Exception) { null }
+                    }
+                    if (fallbackUri != null &&
+                        (fallbackUri.scheme == "https" ||
+                         fallbackUri.scheme == "http") &&
+                        isOfficialHost(fallbackUri.host)) {
+                        view.loadUrl(fallbackUri.toString())
+                    }
+                    return true
+                }
+                // spotify:, youtube:, market:, tel: etc.:
+                // bloqueado para nao sair do Nuvio Play.
+                return true
+            }
+
+            override fun onReceivedError(
+                view: WebView, request: WebResourceRequest,
+                error: WebResourceError
+            ) {
+                // Erro de sub-recurso nao derruba a area;
+                // pagina principal mostra a reserva do
+                // proprio site oficial quando houver.
+            }
+        }
+        view.webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(
+                view: View, callback: CustomViewCallback
+            ) {
+                if (customView != null) {
+                    callback.onCustomViewHidden()
+                    return
+                }
+                customView = view
+                customCallback = callback
+                root.addView(view, FrameLayout.LayoutParams(-1, -1))
+                officialPanel?.visibility = View.GONE
+                web.visibility = View.GONE
+            }
+
+            override fun onHideCustomView() {
+                customView?.let { root.removeView(it) }
+                customView = null
+                customCallback?.onCustomViewHidden()
+                customCallback = null
+                officialPanel?.visibility = View.VISIBLE
+                officialWeb?.requestFocus()
+            }
+
+            override fun onPermissionRequest(
+                request: PermissionRequest
+            ) {
+                // Sem microfone/camera para site oficial.
+                request.deny()
+            }
+        }
+        view.setDownloadListener { _, _, _, _, _ ->
+            // Download nao sai para outro aplicativo.
+        }
+    }
+
+    private fun openOfficialInternal(id: String) {
+        val title = if (id == "youtube") "YouTube" else "Spotify"
+        var panel = officialPanel
+        var view = officialWeb
+        if (panel == null || view == null) {
+            panel = LinearLayout(this)
+            panel.orientation = LinearLayout.VERTICAL
+            panel.setBackgroundColor(
+                Color.parseColor("#04122E"))
+            val bar = LinearLayout(this)
+            bar.orientation = LinearLayout.HORIZONTAL
+            bar.gravity = Gravity.CENTER_VERTICAL
+            bar.setPadding(12, 8, 12, 8)
+            bar.setBackgroundColor(
+                Color.parseColor("#07265C"))
+            val back = Button(this)
+            back.text = "← VOLTAR AO NUVIO"
+            back.setTextColor(Color.WHITE)
+            back.setBackgroundColor(
+                Color.parseColor("#005FC4"))
+            back.setOnClickListener {
+                closeOfficialInternal()
+            }
+            val label = TextView(this)
+            label.setTextColor(Color.WHITE)
+            label.textSize = 18f
+            label.setPadding(18, 0, 0, 0)
+            officialTitle = label
+            val reload = Button(this)
+            reload.text = "⟳"
+            reload.contentDescription = "Recarregar"
+            reload.setTextColor(Color.WHITE)
+            reload.setBackgroundColor(
+                Color.parseColor("#005FC4"))
+            reload.setOnClickListener {
+                officialWeb?.reload()
+            }
+            bar.addView(back, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT))
+            bar.addView(label, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            bar.addView(reload, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT))
+            view = WebView(this)
+            configureOfficialWeb(view)
+            panel.addView(bar, LinearLayout.LayoutParams(-1, -2))
+            panel.addView(view, LinearLayout.LayoutParams(-1, 0, 1f))
+            officialPanel = panel
+            officialWeb = view
+            root.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        }
+        officialTitle?.text = "$title oficial · dentro do Nuvio Play"
+        panel.visibility = View.VISIBLE
+        panel.bringToFront()
+        view.loadUrl(officialUrl(id))
+        view.requestFocus()
+    }
+
+    private fun closeOfficialInternal() {
+        val panel = officialPanel ?: return
+        if (panel.visibility != View.VISIBLE) return
+        officialWeb?.loadUrl("about:blank")
+        panel.visibility = View.GONE
+        web.visibility = View.VISIBLE
+        web.requestFocus()
+    }
+
+    private fun officialInternalVisible(): Boolean =
+        officialPanel?.visibility == View.VISIBLE
 
     inner class OrientationBridge {
         @JavascriptInterface
@@ -169,7 +386,7 @@ class SiteActivity : AppCompatActivity() {
         settings.displayZoomControls = false
         settings.textZoom = 100
         settings.userAgentString =
-            settings.userAgentString + " NuvioPlayAPK/2.0.18"
+            settings.userAgentString + " NuvioPlayAPK/2.0.19"
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance()
             .setAcceptThirdPartyCookies(web, true)
@@ -188,10 +405,16 @@ class SiteActivity : AppCompatActivity() {
                     val host = request.url.host ?: ""
                     if (host == "nuvio-play.aotvzx.workers.dev" ||
                         request.isForMainFrame.not()) return false
+                    if (isOfficialHost(host)) {
+                        // Nunca entregar ao app instalado:
+                        // abre na area interna do Nuvio.
+                        openOfficialInternal(
+                            if (host.contains("spotify"))
+                                "spotify" else "youtube")
+                        return true
+                    }
                     if (url.contains("wa.me") ||
-                        url.contains("play.google.com") ||
-                        url.contains("youtube.com") ||
-                        url.contains("spotify.com")) {
+                        url.contains("play.google.com")) {
                         startActivity(Intent(Intent.ACTION_VIEW,
                             Uri.parse(url)))
                         return true
@@ -270,7 +493,24 @@ class SiteActivity : AppCompatActivity() {
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
                     if (customView != null) {
-                        web.webChromeClient?.onHideCustomView()
+                        // Tela cheia pode ser do player ou da
+                        // area oficial interna.
+                        if (officialInternalVisible()) {
+                            officialWeb?.webChromeClient
+                                ?.onHideCustomView()
+                        } else {
+                            web.webChromeClient
+                                ?.onHideCustomView()
+                        }
+                        return
+                    }
+                    if (officialInternalVisible()) {
+                        val view = officialWeb
+                        if (view != null && view.canGoBack()) {
+                            view.goBack()
+                        } else {
+                            closeOfficialInternal()
+                        }
                         return
                     }
                     // Voltar do site, uma tela por vez.
@@ -281,6 +521,8 @@ class SiteActivity : AppCompatActivity() {
             })
 
         web.addJavascriptInterface(OrientationBridge(), "NuvioOrientation")
+        web.addJavascriptInterface(
+            OfficialAppsBridge(), "NuvioOfficialApps")
         web.addJavascriptInterface(RadioBridge(), "NuvioRadio")
         RadioService.stateListener = { json ->
             runOnUiThread {
@@ -358,6 +600,12 @@ class SiteActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         RadioService.stateListener = null
+        officialWeb?.let {
+            (it.parent as? ViewGroup)?.removeView(it)
+            it.destroy()
+        }
+        officialWeb = null
+        officialPanel = null
         (web.parent as? ViewGroup)?.removeView(web)
         web.destroy()
         super.onDestroy()
