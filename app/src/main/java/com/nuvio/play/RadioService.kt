@@ -17,6 +17,7 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -53,12 +54,28 @@ import org.json.JSONObject
  * "tocando" sem audio. Audio focus (chamada, outro app),
  * fone/Bluetooth desconectado (becoming noisy) e wake
  * lock de rede so enquanto toca sao do ExoPlayer/sistema.
+ *
+ * RADIO GUARDIAO 3.0: fingerprint local por emissora,
+ * perfil adaptativo (stall/tentativas/backoff/buffer),
+ * recuperacao preditiva por buffer sem avanco, handover
+ * Wi-Fi/dados com uma recuperacao, memoria da ultima
+ * emissora/estado e diagnostico interno. Isolado do
+ * catalogo/player principal; silencio natural com tempo
+ * avancando nao e falha e recuperacao so conta apos
+ * avanco real de audio confirmado.
  */
 class RadioService : Service() {
 
     data class Station(
         val id: String, val name: String, val url: String,
-        val cover: String, val meta: String
+        val cover: String, val meta: String,
+        val codec: String = "", val bitrate: Int = 0,
+        val protocol: String = "progressive"
+    )
+
+    data class GuardiaoProfile(
+        val bufferSec: Int, val maxAttempts: Int,
+        val stallMs: Long, val backoffScale: Double
     )
 
     private val handler = Handler(Looper.getMainLooper())
@@ -73,6 +90,23 @@ class RadioService : Service() {
     private var lastProgressAt = 0L
     private var lastPosition = 0L
     private var foregroundStarted = false
+    private var startedAt = 0L
+    private var reconnectAt = 0L
+    private var pendingConfirm = false
+    private var riskChecks = 0
+    private var lastNetworkKind = ""
+    private var handoverScheduled = false
+
+    private val handoverRunnable = Runnable {
+        handoverScheduled = false
+        if (wantPlay && (state == "reconnecting" ||
+                state == "unavailable")) {
+            handler.removeCallbacks(retryRunnable)
+            retryScheduled = false
+            attempt = 0
+            startStream()
+        }
+    }
 
     private val retryRunnable = Runnable {
         retryScheduled = false
@@ -86,20 +120,35 @@ class RadioService : Service() {
                 state != "unavailable") {
                 val now = System.currentTimeMillis()
                 val position = current.currentPosition
+                val bufferedAhead =
+                    current.bufferedPosition - position
+                if (state == "playing" &&
+                    bufferedAhead in 1..1500) {
+                    riskChecks++
+                    if (riskChecks == 2) {
+                        guardiaoEvent("risk", bufferedAhead)
+                    }
+                } else {
+                    riskChecks = 0
+                }
                 if (position > lastPosition + 500) {
                     lastPosition = position
                     lastProgressAt = now
+                    if (pendingConfirm) {
+                        pendingConfirm = false
+                        guardiaoConfirm()
+                    }
                     if (state != "playing" && current.isPlaying) {
                         attempt = 0
                         setState("playing")
                     }
-                } else if (now - lastProgressAt > STALL_MS) {
-                    // Sem avanco de audio: reconecta a mesma
-                    // emissora em vez de ficar mudo "tocando".
+                } else if (now - lastProgressAt >
+                    guardiaoProfile().stallMs) {
+                    guardiaoFail("no-data")
                     scheduleRetry(immediate = true)
                 }
             }
-            if (wantPlay) handler.postDelayed(this, 4000)
+            if (wantPlay) handler.postDelayed(this, 2000)
         }
     }
 
@@ -170,16 +219,24 @@ class RadioService : Service() {
                         when (playbackState) {
                             Player.STATE_READY -> {
                                 if (wantPlay) {
-                                    attempt = 0
+                                    // Ready nao confirma audio:
+                                    // watchdog confirma avanco.
+                                    pendingConfirm = true
                                     lastProgressAt =
                                         System.currentTimeMillis()
                                     lastPosition =
                                         currentPosition
-                                    setState("playing")
+                                    setState(
+                                        if (attempt > 0)
+                                            "reconnecting"
+                                        else "loading")
                                 }
                             }
                             Player.STATE_BUFFERING -> {
                                 if (wantPlay) {
+                                    if (state == "playing") {
+                                        guardiaoInterruption()
+                                    }
                                     setState(
                                         if (attempt > 0)
                                             "reconnecting"
@@ -189,7 +246,10 @@ class RadioService : Service() {
                             Player.STATE_ENDED -> {
                                 // Radio ao vivo nao termina:
                                 // transmissao caiu.
-                                if (wantPlay) scheduleRetry()
+                                if (wantPlay) {
+                                    guardiaoFail("ended")
+                                    scheduleRetry()
+                                }
                             }
                         }
                     }
@@ -197,7 +257,20 @@ class RadioService : Service() {
                     override fun onPlayerError(
                         error: PlaybackException
                     ) {
-                        if (wantPlay) scheduleRetry()
+                        if (wantPlay) {
+                            val name = error.errorCodeName
+                            guardiaoFail(when {
+                                name.contains("DECODER") ->
+                                    "decode"
+                                name.contains("FORMAT") ->
+                                    "format"
+                                name.contains("NETWORK") ||
+                                    name.contains("IO") ->
+                                    "network"
+                                else -> "stream"
+                            })
+                            scheduleRetry()
+                        }
                     }
 
                     override fun onMediaItemTransition(
@@ -222,23 +295,42 @@ class RadioService : Service() {
         networkCallback = object :
             ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                handler.post { networkHandover("online") }
+            }
+
+            override fun onCapabilitiesChanged(
+                network: Network,
+                capabilities: NetworkCapabilities
+            ) {
+                val kind = when {
+                    capabilities.hasTransport(
+                        NetworkCapabilities.TRANSPORT_WIFI) ->
+                        "wifi"
+                    capabilities.hasTransport(
+                        NetworkCapabilities.TRANSPORT_CELLULAR) ->
+                        "cellular"
+                    capabilities.hasTransport(
+                        NetworkCapabilities.TRANSPORT_ETHERNET) ->
+                        "ethernet"
+                    else -> "other"
+                }
                 handler.post {
-                    // Internet voltou (Wi-Fi/dados): tenta
-                    // ja, sem esperar o backoff.
-                    if (wantPlay &&
-                        (state == "reconnecting" ||
-                            state == "unavailable")) {
-                        handler.removeCallbacks(retryRunnable)
-                        retryScheduled = false
-                        attempt = 0
-                        startStream()
+                    if (kind != lastNetworkKind) {
+                        val first = lastNetworkKind.isEmpty()
+                        lastNetworkKind = kind
+                        if (!first) networkHandover(kind)
                     }
                 }
             }
 
             override fun onLost(network: Network) {
                 handler.post {
+                    guardiaoEvent("handover", 0)
                     if (wantPlay && state == "playing") {
+                        if (reconnectAt == 0L) {
+                            reconnectAt =
+                                System.currentTimeMillis()
+                        }
                         setState("reconnecting")
                     }
                 }
@@ -268,6 +360,9 @@ class RadioService : Service() {
                 }
                 wantPlay = true
                 attempt = 0
+                startedAt = System.currentTimeMillis()
+                reconnectAt = 0
+                guardiaoPlay()
                 saveState()
                 startStream()
             }
@@ -304,7 +399,11 @@ class RadioService : Service() {
                     name = item.optString("name", "Rádio"),
                     url = url,
                     cover = item.optString("cover"),
-                    meta = item.optString("meta", "Rádio Brasil")
+                    meta = item.optString("meta", "Rádio Brasil"),
+                    codec = item.optString("codec"),
+                    bitrate = item.optInt("bitrate"),
+                    protocol = item.optString(
+                        "protocol", "progressive")
                 ))
             }
         } catch (e: Exception) {
@@ -345,6 +444,10 @@ class RadioService : Service() {
                         }
                         .build())
                 .build())
+        if (startedAt == 0L) {
+            startedAt = System.currentTimeMillis()
+        }
+        pendingConfirm = false
         current.playWhenReady = true
         current.prepare()
         lastProgressAt = System.currentTimeMillis()
@@ -356,17 +459,25 @@ class RadioService : Service() {
     private fun scheduleRetry(immediate: Boolean = false) {
         if (!wantPlay || retryScheduled) return
         attempt++
-        if (attempt > MAX_ATTEMPTS) {
+        val profile = guardiaoProfile()
+        guardiaoRetry()
+        if (reconnectAt == 0L) {
+            reconnectAt = System.currentTimeMillis()
+        }
+        if (attempt > profile.maxAttempts) {
             // Desiste sem prender a interface: estado real
             // de indisponivel, usuario troca ou tenta de
             // novo pelo play.
             player?.playWhenReady = false
+            guardiaoUnavailable()
             setState("unavailable")
             return
         }
         setState("reconnecting")
         retryScheduled = true
-        val delay = if (immediate) 0L else backoffMs(attempt)
+        val delay = if (immediate) 0L else
+            (backoffMs(attempt) * profile.backoffScale)
+                .toLong()
         handler.postDelayed(retryRunnable, delay)
     }
 
@@ -386,6 +497,9 @@ class RadioService : Service() {
         }
         wantPlay = true
         attempt = 0
+        startedAt = System.currentTimeMillis()
+        reconnectAt = 0
+        guardiaoPlay()
         saveState()
         // Ao vivo: retomar entra no ponto atual da
         // transmissao, nao no buffer velho.
@@ -415,6 +529,9 @@ class RadioService : Service() {
         index = (index + delta + queue.size) % queue.size
         wantPlay = true
         attempt = 0
+        startedAt = System.currentTimeMillis()
+        reconnectAt = 0
+        guardiaoPlay()
         saveState()
         startStream()
     }
@@ -439,7 +556,7 @@ class RadioService : Service() {
 
     private fun startWatchdog() {
         handler.removeCallbacks(watchdogRunnable)
-        handler.postDelayed(watchdogRunnable, 4000)
+        handler.postDelayed(watchdogRunnable, 2000)
     }
 
     private fun setState(next: String) {
@@ -449,11 +566,19 @@ class RadioService : Service() {
 
     private fun stateJson(): String {
         val station = currentStation()
+        val runtime = Runtime.getRuntime()
         return JSONObject()
             .put("state", state)
             .put("id", station?.id ?: "")
             .put("name", station?.name ?: "")
             .put("attempt", attempt)
+            .put("guardiao", JSONObject()
+                .put("version", 3)
+                .put("stations", guardiaoStations().length())
+                .put("memoryMb",
+                    (runtime.totalMemory() -
+                        runtime.freeMemory()) / 1048576)
+                .put("network", lastNetworkKind))
             .toString()
     }
 
@@ -632,12 +757,19 @@ class RadioService : Service() {
                 .put("name", station.name)
                 .put("url", station.url)
                 .put("cover", station.cover)
-                .put("meta", station.meta))
+                .put("meta", station.meta)
+                .put("codec", station.codec)
+                .put("bitrate", station.bitrate)
+                .put("protocol", station.protocol))
         }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
             .putString("queue", array.toString())
             .putInt("index", index)
             .putBoolean("wantPlay", wantPlay)
+            .putString("lastStationId",
+                currentStation()?.id ?: "")
+            .putString("playbackState", state)
+            .putFloat("volume", player?.volume ?: 1f)
             .apply()
     }
 
@@ -650,7 +782,225 @@ class RadioService : Service() {
         index = prefs.getInt("index", 0)
             .coerceIn(0, queue.lastIndex)
         wantPlay = prefs.getBoolean("wantPlay", false)
+        player?.volume = prefs.getFloat("volume", 1f)
+            .coerceIn(0f, 1f)
         return true
+    }
+
+
+    // ----- RADIO GUARDIAO 3.0 (interno, sem UI) -----
+    private fun guardiaoPrefs() = getSharedPreferences(
+        "nuvio-radio-guardiao", MODE_PRIVATE)
+
+    private fun guardiaoStations(): JSONObject {
+        return try {
+            JSONObject(guardiaoPrefs().getString(
+                "stations", "{}") ?: "{}")
+        } catch (e: Exception) { JSONObject() }
+    }
+
+    private fun guardiaoKey(station: Station): String {
+        if (station.id.isNotBlank()) return "id:" + station.id
+        return "h:" + (station.url + "|" + station.name)
+            .hashCode().toString(36)
+    }
+
+    private fun guardiaoFingerprint(
+        create: Boolean = true
+    ): JSONObject? {
+        val station = currentStation() ?: return null
+        val stations = guardiaoStations()
+        val key = guardiaoKey(station)
+        var fp = stations.optJSONObject(key)
+        if (fp == null) {
+            if (!create) return null
+            fp = JSONObject()
+                .put("plays", 0).put("successes", 0)
+                .put("failures", 0).put("interruptions", 0)
+                .put("recoveries", 0)
+                .put("reconnectAttempts", 0)
+                .put("unavailable", 0)
+                .put("avgConnectMs", 0)
+            stations.put(key, fp)
+        }
+        fp.put("protocol", station.protocol)
+            .put("codec", station.codec.take(24))
+            .put("bitrate", station.bitrate)
+        return fp
+    }
+
+    private fun saveGuardiaoStations(stations: JSONObject) {
+        // Teto de 80 emissoras: remove as mais antigas.
+        while (stations.length() > 80) {
+            var oldestKey: String? = null
+            var oldestAt = Long.MAX_VALUE
+            val keys = stations.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val at = stations.optJSONObject(key)
+                    ?.optLong("lastSeenAt") ?: 0
+                if (at < oldestAt) {
+                    oldestAt = at
+                    oldestKey = key
+                }
+            }
+            if (oldestKey == null) break
+            stations.remove(oldestKey)
+        }
+        guardiaoPrefs().edit()
+            .putString("stations", stations.toString())
+            .apply()
+    }
+
+    private fun updateFingerprint(
+        change: (JSONObject) -> Unit
+    ) {
+        val station = currentStation() ?: return
+        val stations = guardiaoStations()
+        val key = guardiaoKey(station)
+        val fp = stations.optJSONObject(key) ?: JSONObject()
+            .put("plays", 0).put("successes", 0)
+            .put("failures", 0).put("interruptions", 0)
+            .put("recoveries", 0)
+            .put("reconnectAttempts", 0)
+            .put("unavailable", 0).put("avgConnectMs", 0)
+        fp.put("protocol", station.protocol)
+            .put("codec", station.codec.take(24))
+            .put("bitrate", station.bitrate)
+            .put("lastSeenAt", System.currentTimeMillis())
+        change(fp)
+        stations.put(key, fp)
+        saveGuardiaoStations(stations)
+    }
+
+    private fun guardiaoProfile(): GuardiaoProfile {
+        val station = currentStation()
+        val fp = guardiaoFingerprint(create = false)
+        val failures = fp?.optInt("failures") ?: 0
+        val interruptions = fp?.optInt("interruptions") ?: 0
+        val avgConnect = fp?.optLong("avgConnectMs") ?: 0
+        val unstable = failures + interruptions >= 4
+        val slowStation = avgConnect >= 6000
+        val protocol = station?.protocol ?: "progressive"
+        val bufferSec = if (protocol == "hls") {
+            if (unstable) 45 else 30
+        } else {
+            if (unstable) 50 else 35
+        }
+        return GuardiaoProfile(
+            bufferSec = bufferSec,
+            maxAttempts = if (unstable) 10 else MAX_ATTEMPTS,
+            stallMs = when {
+                slowStation -> 20_000L
+                unstable -> 15_000L
+                else -> STALL_MS
+            },
+            backoffScale = if (slowStation) 1.5 else 1.0
+        )
+    }
+
+    private fun guardiaoEvent(type: String, value: Long) {
+        val prefs = guardiaoPrefs()
+        val events = try {
+            JSONArray(prefs.getString("events", "[]") ?: "[]")
+        } catch (e: Exception) { JSONArray() }
+        events.put(JSONObject()
+            .put("type", type)
+            .put("at", System.currentTimeMillis())
+            .put("station", currentStation()?.let {
+                guardiaoKey(it)
+            } ?: "")
+            .put("value", value))
+        val trimmed = JSONArray()
+        val from = maxOf(0, events.length() - 120)
+        for (i in from until events.length()) {
+            trimmed.put(events.opt(i))
+        }
+        prefs.edit().putString("events", trimmed.toString())
+            .apply()
+    }
+
+    private fun guardiaoPlay() {
+        updateFingerprint {
+            it.put("plays", it.optInt("plays") + 1)
+                .put("bufferSec", guardiaoProfile().bufferSec)
+        }
+    }
+
+    private fun guardiaoConfirm() {
+        val now = System.currentTimeMillis()
+        val connectMs = if (startedAt > 0) {
+            maxOf(0, now - startedAt)
+        } else 0
+        val reconnectMs = if (reconnectAt > 0) {
+            maxOf(0, now - reconnectAt)
+        } else 0
+        updateFingerprint { fp ->
+            fp.put("successes", fp.optInt("successes") + 1)
+            if (connectMs > 0) {
+                val avg = fp.optLong("avgConnectMs")
+                fp.put("lastConnectMs", connectMs)
+                    .put("avgConnectMs", if (avg > 0) {
+                        (avg * 0.7 + connectMs * 0.3).toLong()
+                    } else connectMs)
+            }
+            if (reconnectMs > 0) {
+                fp.put("recoveries",
+                    fp.optInt("recoveries") + 1)
+            }
+        }
+        if (reconnectMs > 0) {
+            guardiaoEvent("recovered", reconnectMs)
+        }
+        startedAt = 0
+        reconnectAt = 0
+    }
+
+    private fun guardiaoFail(kind: String) {
+        updateFingerprint {
+            it.put("failures", it.optInt("failures") + 1)
+                .put("lastFailureAt",
+                    System.currentTimeMillis())
+                .put("lastError", kind.take(40))
+        }
+        guardiaoEvent("failure", 0)
+    }
+
+    private fun guardiaoInterruption() {
+        updateFingerprint {
+            it.put("interruptions",
+                it.optInt("interruptions") + 1)
+        }
+        if (reconnectAt == 0L) {
+            reconnectAt = System.currentTimeMillis()
+        }
+        guardiaoEvent("interruption", 0)
+    }
+
+    private fun guardiaoRetry() {
+        updateFingerprint {
+            it.put("reconnectAttempts",
+                it.optInt("reconnectAttempts") + 1)
+        }
+        guardiaoEvent("reconnect", attempt.toLong())
+    }
+
+    private fun guardiaoUnavailable() {
+        updateFingerprint {
+            it.put("unavailable",
+                it.optInt("unavailable") + 1)
+        }
+        guardiaoEvent("unavailable", 0)
+    }
+
+    private fun networkHandover(kind: String) {
+        guardiaoEvent("handover", 0)
+        if (!wantPlay || handoverScheduled) return
+        if (state != "reconnecting" &&
+            state != "unavailable") return
+        // Uma recuperacao por transicao, mesma emissora.
+        handoverScheduled = true
+        handler.postDelayed(handoverRunnable, 600)
     }
 
     override fun onDestroy() {
