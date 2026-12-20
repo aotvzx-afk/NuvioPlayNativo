@@ -27,6 +27,8 @@ import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import java.security.SecureRandom
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * APK = o proprio aplicativo do site, sem tela diferente.
@@ -326,6 +328,126 @@ class SiteActivity : AppCompatActivity() {
         fun getState(): String = RadioService.lastStateJson
     }
 
+
+    // AUTOGOL (dono, 2026-12-20): a aba FUTEBOL programa o
+    // jogo aqui; o alarme vive no Android, mesmo com o app
+    // fechado. So identidade do canal, sem URL/credencial.
+    inner class AutoGolBridge {
+        @JavascriptInterface
+        fun schedule(json: String): String {
+            return try {
+                val obj = JSONObject(json)
+                val schedule = AutoGolSchedule(
+                    id = obj.optString("id"),
+                    triggerAtMs = obj.optLong("triggerAtMs"),
+                    channelId = obj.optString("channelId"),
+                    channelName = obj.optString("channelName"),
+                    title = obj.optString("title"))
+                if (schedule.id.isBlank() ||
+                    schedule.channelId.isBlank()) {
+                    return JSONObject().put("ok", false)
+                        .put("error", "dados").toString()
+                }
+                requestNotificationPermission()
+                val mode = AutoGolAlarmManager.schedule(
+                    this@SiteActivity, schedule)
+                JSONObject().put("ok", mode != "past" &&
+                    mode != "error").put("mode", mode)
+                    .put("exact",
+                        AutoGolAlarmManager.canScheduleExact(
+                            this@SiteActivity)).toString()
+            } catch (e: Exception) {
+                JSONObject().put("ok", false)
+                    .put("error", "falha").toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun cancel(id: String): Boolean {
+            AutoGolAlarmManager.cancel(this@SiteActivity, id)
+            AutoGolLaunchController.dismiss(this@SiteActivity, id)
+            return true
+        }
+
+        @JavascriptInterface
+        fun list(): String {
+            val array = JSONArray()
+            AutoGolStore.all(this@SiteActivity).forEach {
+                array.put(it.toJson())
+            }
+            return array.toString()
+        }
+
+        @JavascriptInterface
+        fun status(): String = JSONObject()
+            .put("exact", AutoGolAlarmManager
+                .canScheduleExact(this@SiteActivity))
+            .put("launcher", AutoGolLaunchController
+                .isDefaultLauncher(this@SiteActivity))
+            .put("deviceOwner", AutoGolLaunchController
+                .isDeviceOwner(this@SiteActivity))
+            .toString()
+
+        @JavascriptInterface
+        fun openExactAlarmSettings(): Boolean {
+            if (android.os.Build.VERSION.SDK_INT < 31) {
+                return true
+            }
+            return try {
+                startActivity(Intent(
+                    android.provider.Settings
+                        .ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                    Uri.parse("package:" + packageName)))
+                true
+            } catch (e: Exception) { false }
+        }
+    }
+
+    private fun autoGolParams(intent: Intent?): String {
+        val channelId = intent?.getStringExtra(
+            AutoGolAlarmManager.EXTRA_CHANNEL_ID) ?: ""
+        if (channelId.isBlank()) return ""
+        val scheduleId = intent?.getStringExtra(
+            AutoGolAlarmManager.EXTRA_SCHEDULE_ID) ?: ""
+        val channelName = intent?.getStringExtra(
+            AutoGolAlarmManager.EXTRA_CHANNEL_NAME) ?: ""
+        val title = intent?.getStringExtra(
+            AutoGolAlarmManager.EXTRA_TITLE) ?: ""
+        if (scheduleId.isNotBlank()) {
+            AutoGolLaunchController.dismiss(this, scheduleId)
+        }
+        return "&autogol=" + Uri.encode(scheduleId) +
+            "&autogolChannel=" + Uri.encode(channelId) +
+            "&autogolName=" + Uri.encode(channelName) +
+            "&autogolTitle=" + Uri.encode(title)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val channelId = intent.getStringExtra(
+            AutoGolAlarmManager.EXTRA_CHANNEL_ID) ?: ""
+        if (channelId.isBlank()) return
+        val payload = JSONObject()
+            .put("id", intent.getStringExtra(
+                AutoGolAlarmManager.EXTRA_SCHEDULE_ID) ?: "")
+            .put("channelId", channelId)
+            .put("channelName", intent.getStringExtra(
+                AutoGolAlarmManager.EXTRA_CHANNEL_NAME) ?: "")
+            .put("title", intent.getStringExtra(
+                AutoGolAlarmManager.EXTRA_TITLE) ?: "")
+        val scheduleId = payload.optString("id")
+        if (scheduleId.isNotBlank()) {
+            AutoGolLaunchController.dismiss(this, scheduleId)
+        }
+        runOnUiThread {
+            web.evaluateJavascript(
+                "window.__nuvioAutoGol&&" +
+                    "window.__nuvioAutoGol(" +
+                    payload.toString() + ")", null)
+        }
+    }
+
     private fun requestNotificationPermission() {
         if (android.os.Build.VERSION.SDK_INT < 33) return
         val granted = checkSelfPermission(
@@ -386,7 +508,7 @@ class SiteActivity : AppCompatActivity() {
         settings.displayZoomControls = false
         settings.textZoom = 100
         settings.userAgentString =
-            settings.userAgentString + " NuvioPlayAPK/2.0.19"
+            settings.userAgentString + " NuvioPlayAPK/2.0.20"
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance()
             .setAcceptThirdPartyCookies(web, true)
@@ -524,6 +646,7 @@ class SiteActivity : AppCompatActivity() {
         web.addJavascriptInterface(
             OfficialAppsBridge(), "NuvioOfficialApps")
         web.addJavascriptInterface(RadioBridge(), "NuvioRadio")
+        web.addJavascriptInterface(AutoGolBridge(), "NuvioAutoGol")
         RadioService.stateListener = { json ->
             runOnUiThread {
                 web.evaluateJavascript(
@@ -535,11 +658,15 @@ class SiteActivity : AppCompatActivity() {
         if (savedInstanceState == null) {
             web.loadUrl(
                 "https://nuvio-play.aotvzx.workers.dev/" +
-                "?apk=1&mac=" + Uri.encode(deviceMac()))
+                "?apk=1&mac=" + Uri.encode(deviceMac()) +
+                autoGolParams(intent))
         } else {
             web.restoreState(savedInstanceState)
         }
         web.requestFocus()
+        try {
+            AutoGolAlarmManager.rescheduleAll(this)
+        } catch (e: Exception) { }
     }
 
     private fun showRetry() {
