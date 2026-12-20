@@ -96,6 +96,7 @@ class RadioService : Service() {
     private var riskChecks = 0
     private var lastNetworkKind = ""
     private var handoverScheduled = false
+    private var selectionSeq = 0L
 
     private val handoverRunnable = Runnable {
         handoverScheduled = false
@@ -276,11 +277,12 @@ class RadioService : Service() {
                     override fun onMediaItemTransition(
                         mediaItem: MediaItem?, reason: Int
                     ) {
-                        val at = currentMediaItemIndex
-                        if (at in queue.indices && at != index) {
-                            index = at
-                            saveState()
-                        }
+                        // Um item so no player: o indice dele
+                        // e sempre 0 e NAO e o indice da fila.
+                        // Mapear um no outro publicava a
+                        // primeira emissora (Jovem Pan) com o
+                        // audio de outra. Quem manda no indice
+                        // e ACTION_PLAY/step, nunca o player.
                         publish()
                     }
                 })
@@ -360,6 +362,7 @@ class RadioService : Service() {
                 }
                 wantPlay = true
                 attempt = 0
+                selectionSeq++
                 startedAt = System.currentTimeMillis()
                 reconnectAt = 0
                 guardiaoPlay()
@@ -527,6 +530,7 @@ class RadioService : Service() {
             }
         }
         index = (index + delta + queue.size) % queue.size
+        selectionSeq++
         wantPlay = true
         attempt = 0
         startedAt = System.currentTimeMillis()
@@ -572,6 +576,9 @@ class RadioService : Service() {
             .put("id", station?.id ?: "")
             .put("name", station?.name ?: "")
             .put("attempt", attempt)
+            .put("stationIndex", index)
+            .put("queueSize", queue.size)
+            .put("selectionSeq", selectionSeq)
             .put("guardiao", JSONObject()
                 .put("version", 3)
                 .put("stations", guardiaoStations().length())
