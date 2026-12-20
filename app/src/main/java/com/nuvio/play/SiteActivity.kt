@@ -66,14 +66,57 @@ class SiteActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun openSearch(id: String, query: String): Boolean {
+            val clean = id.lowercase()
+            if (clean != "youtube" && clean != "spotify") {
+                return false
+            }
+            val cleanQuery = query
+                .replace(Regex("[\\u0000-\\u001f\\u007f]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim().take(120)
+            if (cleanQuery.isEmpty()) return false
+            runOnUiThread {
+                openOfficialInternal(clean, cleanQuery)
+            }
+            return true
+        }
+
+        @JavascriptInterface
         fun close() {
             runOnUiThread { closeOfficialInternal() }
         }
     }
 
-    private fun officialUrl(id: String): String =
-        if (id == "youtube") "https://www.youtube.com/"
-        else "https://open.spotify.com/"
+    private fun officialUrl(
+        id: String, query: String = ""
+    ): String {
+        val cleanQuery = query.trim().take(120)
+        if (cleanQuery.isEmpty()) {
+            return if (id == "youtube") {
+                "https://www.youtube.com/"
+            } else {
+                "https://open.spotify.com/"
+            }
+        }
+        // Busca oficial ja preenchida (cantor da radio):
+        // YouTube results?search_query=... e Spotify
+        // /search/<cantor>, sempre na WebView interna.
+        return if (id == "youtube") {
+            Uri.Builder().scheme("https")
+                .authority("www.youtube.com")
+                .appendPath("results")
+                .appendQueryParameter(
+                    "search_query", cleanQuery)
+                .build().toString()
+        } else {
+            Uri.Builder().scheme("https")
+                .authority("open.spotify.com")
+                .appendPath("search")
+                .appendPath(cleanQuery)
+                .build().toString()
+        }
+    }
 
     private fun isOfficialHost(host: String?): Boolean {
         val h = (host ?: "").lowercase()
@@ -190,7 +233,7 @@ class SiteActivity : AppCompatActivity() {
         }
     }
 
-    private fun openOfficialInternal(id: String) {
+    private fun openOfficialInternal(id: String, query: String = "") {
         val title = if (id == "youtube") "YouTube" else "Spotify"
         var panel = officialPanel
         var view = officialWeb
@@ -243,10 +286,14 @@ class SiteActivity : AppCompatActivity() {
             officialWeb = view
             root.addView(panel, FrameLayout.LayoutParams(-1, -1))
         }
-        officialTitle?.text = "$title oficial · dentro do Nuvio Play"
+        officialTitle?.text = if (query.isBlank()) {
+            "$title oficial · dentro do Nuvio Play"
+        } else {
+            "$title · ${query.take(48)}"
+        }
         panel.visibility = View.VISIBLE
         panel.bringToFront()
-        view.loadUrl(officialUrl(id))
+        view.loadUrl(officialUrl(id, query))
         view.requestFocus()
     }
 
