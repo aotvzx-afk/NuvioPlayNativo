@@ -61,6 +61,68 @@ class SiteActivity : AppCompatActivity() {
         }
     }
 
+
+    // RADIO ENGINE 2.0: a radio toca no servico Android
+    // nativo (tela bloqueada/minimizado), nao no audio da
+    // pagina. A pagina so manda a fila e espelha o estado.
+    inner class RadioBridge {
+        @JavascriptInterface
+        fun play(queueJson: String, index: Int) {
+            requestNotificationPermission()
+            RadioService.send(
+                this@SiteActivity, RadioService.ACTION_PLAY,
+                queueJson, index)
+        }
+
+        @JavascriptInterface
+        fun pause() {
+            RadioService.send(
+                this@SiteActivity, RadioService.ACTION_PAUSE)
+        }
+
+        @JavascriptInterface
+        fun resume() {
+            requestNotificationPermission()
+            RadioService.send(
+                this@SiteActivity, RadioService.ACTION_RESUME)
+        }
+
+        @JavascriptInterface
+        fun stop() {
+            RadioService.send(
+                this@SiteActivity, RadioService.ACTION_STOP)
+        }
+
+        @JavascriptInterface
+        fun next() {
+            RadioService.send(
+                this@SiteActivity, RadioService.ACTION_NEXT)
+        }
+
+        @JavascriptInterface
+        fun previous() {
+            RadioService.send(
+                this@SiteActivity, RadioService.ACTION_PREVIOUS)
+        }
+
+        @JavascriptInterface
+        fun getState(): String = RadioService.lastStateJson
+    }
+
+    private fun requestNotificationPermission() {
+        if (android.os.Build.VERSION.SDK_INT < 33) return
+        val granted = checkSelfPermission(
+            android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            runOnUiThread {
+                requestPermissions(
+                    arrayOf(android.Manifest.permission
+                        .POST_NOTIFICATIONS), 4202)
+            }
+        }
+    }
+
     private fun deviceMac(): String {
         val prefs = getSharedPreferences("nuvio", MODE_PRIVATE)
         val saved = prefs.getString("mac", "") ?: ""
@@ -107,7 +169,7 @@ class SiteActivity : AppCompatActivity() {
         settings.displayZoomControls = false
         settings.textZoom = 100
         settings.userAgentString =
-            settings.userAgentString + " NuvioPlayAPK/2.0.15"
+            settings.userAgentString + " NuvioPlayAPK/2.0.16"
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance()
             .setAcceptThirdPartyCookies(web, true)
@@ -219,6 +281,15 @@ class SiteActivity : AppCompatActivity() {
             })
 
         web.addJavascriptInterface(OrientationBridge(), "NuvioOrientation")
+        web.addJavascriptInterface(RadioBridge(), "NuvioRadio")
+        RadioService.stateListener = { json ->
+            runOnUiThread {
+                web.evaluateJavascript(
+                    "window.__nuvioRadioNativeEvent&&" +
+                    "window.__nuvioRadioNativeEvent(" +
+                    json + ")", null)
+            }
+        }
         if (savedInstanceState == null) {
             web.loadUrl(
                 "https://nuvio-play.aotvzx.workers.dev/" +
@@ -267,7 +338,11 @@ class SiteActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        web.onPause()
+        // Com a radio nativa tocando, minimizar nao pode
+        // congelar a pagina nem a reproducao: quem toca e
+        // o servico, e a interface volta espelhando o
+        // estado real. Sem radio, comportamento de sempre.
+        if (!RadioService.isActive) web.onPause()
         super.onPause()
     }
 
@@ -282,6 +357,7 @@ class SiteActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        RadioService.stateListener = null
         (web.parent as? ViewGroup)?.removeView(web)
         web.destroy()
         super.onDestroy()
