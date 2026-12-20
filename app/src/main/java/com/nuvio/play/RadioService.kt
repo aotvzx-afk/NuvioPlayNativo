@@ -18,6 +18,7 @@ import android.media.session.PlaybackState
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -292,8 +293,8 @@ class RadioService : Service() {
             IntentFilter(
                 AudioManager.ACTION_AUDIO_BECOMING_NOISY),
             ContextCompat.RECEIVER_NOT_EXPORTED)
-        val connectivity = getSystemService(
-            ConnectivityManager::class.java)
+        val connectivity = ContextCompat.getSystemService(
+            this, ConnectivityManager::class.java)
         networkCallback = object :
             ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
@@ -338,8 +339,22 @@ class RadioService : Service() {
                 }
             }
         }
-        connectivity?.registerDefaultNetworkCallback(
-            networkCallback!!)
+        // Android 5/6 (API 21-23) nao tem callback da rede
+        // padrao (API 24): registra pedido de rede com
+        // internet, mesmo handover, sem custo extra.
+        if (Build.VERSION.SDK_INT >=
+            Build.VERSION_CODES.N) {
+            connectivity?.registerDefaultNetworkCallback(
+                networkCallback!!)
+        } else {
+            connectivity?.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addCapability(
+                        NetworkCapabilities
+                            .NET_CAPABILITY_INTERNET)
+                    .build(),
+                networkCallback!!)
+        }
         isActive = true
     }
 
@@ -593,8 +608,8 @@ class RadioService : Service() {
         lastStateJson = stateJson()
         updateSession()
         if (foregroundStarted) {
-            val manager = getSystemService(
-                NotificationManager::class.java)
+            val manager = ContextCompat.getSystemService(
+                this, NotificationManager::class.java)
             manager?.notify(NOTIFICATION_ID, buildNotification())
         }
         stateListener?.invoke(lastStateJson)
@@ -649,8 +664,8 @@ class RadioService : Service() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             return
         }
-        val manager = getSystemService(
-            NotificationManager::class.java) ?: return
+        val manager = ContextCompat.getSystemService(
+            this, NotificationManager::class.java) ?: return
         if (manager.getNotificationChannel(CHANNEL_ID) != null) {
             return
         }
@@ -664,15 +679,38 @@ class RadioService : Service() {
             })
     }
 
+    private fun pendingFlags(): Int =
+        PendingIntent.FLAG_UPDATE_CURRENT or
+            if (Build.VERSION.SDK_INT >=
+                Build.VERSION_CODES.M) {
+                PendingIntent.FLAG_IMMUTABLE
+            } else {
+                0
+            }
+
     private fun actionIntent(
         action: String, requestCode: Int
     ): PendingIntent {
         val intent = Intent(this, RadioService::class.java)
             .setAction(action)
-        return PendingIntent.getService(
-            this, requestCode, intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or
-                PendingIntent.FLAG_IMMUTABLE)
+        val flags = pendingFlags()
+        // Anterior/próxima/pausar da notificação chegam com o
+        // app em segundo plano (tela bloqueada/minimizado).
+        // getService comum é barrado pelas restrições de
+        // background do Android 12+ quando o processo foi
+        // encerrado e só a notificação restou: o toque não
+        // fazia nada ou a estação divergia da tela. Como o
+        // serviço é foreground de mídia, o PendingIntent
+        // certo é o de foreground service (API 26+); abaixo
+        // disso, getService continua valendo.
+        return if (Build.VERSION.SDK_INT >=
+            Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(
+                this, requestCode, intent, flags)
+        } else {
+            PendingIntent.getService(
+                this, requestCode, intent, flags)
+        }
     }
 
     private fun buildNotification(): Notification {
@@ -683,8 +721,7 @@ class RadioService : Service() {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP
             },
-            PendingIntent.FLAG_UPDATE_CURRENT or
-                PendingIntent.FLAG_IMMUTABLE)
+            pendingFlags())
         val statusText = when (state) {
             "playing" -> station?.meta ?: "Tocando agora"
             "paused" -> "Pausado"
@@ -1016,7 +1053,8 @@ class RadioService : Service() {
         catch (e: Exception) { }
         networkCallback?.let { callback ->
             try {
-                getSystemService(ConnectivityManager::class.java)
+                ContextCompat.getSystemService(
+                    this, ConnectivityManager::class.java)
                     ?.unregisterNetworkCallback(callback)
             } catch (e: Exception) { }
         }

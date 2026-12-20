@@ -169,7 +169,7 @@ class SiteActivity : AppCompatActivity() {
         settings.displayZoomControls = false
         settings.textZoom = 100
         settings.userAgentString =
-            settings.userAgentString + " NuvioPlayAPK/2.0.16"
+            settings.userAgentString + " NuvioPlayAPK/2.0.18"
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance()
             .setAcceptThirdPartyCookies(web, true)
