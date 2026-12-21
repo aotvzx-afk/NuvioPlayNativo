@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -27,6 +28,18 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import java.security.SecureRandom
 import org.json.JSONArray
 import org.json.JSONObject
@@ -54,6 +67,252 @@ class SiteActivity : AppCompatActivity() {
     private var officialWeb: WebView? = null
     private var officialPanel: LinearLayout? = null
     private var officialTitle: TextView? = null
+    // PLAYER NATIVO Media3 (dono, 20/12 22:34): canal ao
+    // vivo toca no ExoPlayer do aparelho (H264/H265,
+    // TS/HLS) numa vista sobre o WebView, no retangulo
+    // que a interface manda (previa/tela cheia/lista/
+    // barra). Interface, PIN, controles e menus seguem
+    // os do site; toque na vista volta para a interface.
+    private var nativePlayer: ExoPlayer? = null
+    private var nativeView: PlayerView? = null
+    private var nativePlayId: Long = 0
+    private var nativeWantedVisible: Boolean = false
+    private var nativeWasPlaying: Boolean = false
+
+    private fun nativeHostAllowed(): Boolean {
+        return try {
+            val host = Uri.parse(web.url ?: "").host ?: ""
+            host == "nuvio-play.aotvzx.workers.dev"
+        } catch (e: Exception) { false }
+    }
+
+    private fun nativeEvent(
+        type: String, errorCode: String = ""
+    ) {
+        val payload = JSONObject()
+            .put("playId", nativePlayId)
+            .put("type", type)
+            .put("errorCode", errorCode)
+        runOnUiThread {
+            if (::web.isInitialized) {
+                web.evaluateJavascript(
+                    "window.__nuvioNativePlayerEvent&&" +
+                        "window.__nuvioNativePlayerEvent(" +
+                        payload.toString() + ")", null)
+            }
+        }
+    }
+
+    private fun ensureNativePlayer(): PlayerView {
+        nativeView?.let { return it }
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(4000, 20000, 1000, 2000)
+            .setTargetBufferBytes(24 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .setBackBuffer(0, false)
+            .build()
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent("NuvioPlay/2.0.25")
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(8000)
+            .setReadTimeoutMs(8000)
+        val trackSelector = DefaultTrackSelector(this)
+        trackSelector.setParameters(
+            trackSelector.buildUponParameters()
+                .setPreferredAudioLanguage("pt")
+                .setForceHighestSupportedBitrate(false))
+        val player = ExoPlayer.Builder(this)
+            .setTrackSelector(trackSelector)
+            .setLoadControl(loadControl)
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(this)
+                    .setDataSourceFactory(httpFactory))
+            .build()
+        player.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_BUFFERING) {
+                    nativeEvent("buffering")
+                } else if (state == Player.STATE_ENDED) {
+                    nativeEvent("ended")
+                }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying) nativeEvent("playing")
+            }
+
+            override fun onRenderedFirstFrame() {
+                nativeEvent("firstFrame")
+            }
+
+            override fun onPlayerError(
+                error: PlaybackException
+            ) {
+                // Sem URL/credencial em log: so o codigo.
+                nativeEvent(
+                    "error",
+                    PlaybackException.getErrorCodeName(
+                        error.errorCode))
+            }
+
+            override fun onVideoSizeChanged(
+                videoSize: VideoSize
+            ) {
+                if (videoSize.width > 0) {
+                    nativeEvent("firstFrame")
+                }
+            }
+        })
+        val view = PlayerView(this)
+        view.player = player
+        view.useController = false
+        view.resizeMode =
+            AspectRatioFrameLayout.RESIZE_MODE_FIT
+        view.keepScreenOn = true
+        view.isFocusable = false
+        view.isFocusableInTouchMode = false
+        view.setBackgroundColor(Color.BLACK)
+        view.visibility = View.GONE
+        view.setOnTouchListener { _, event ->
+            val density = resources.displayMetrics.density
+                .coerceAtLeast(0.5f)
+            val action = when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> "down"
+                MotionEvent.ACTION_UP -> "up"
+                MotionEvent.ACTION_CANCEL -> "cancel"
+                else -> ""
+            }
+            if (action.isNotEmpty()) {
+                val viewLeft = view.left / density
+                val viewTop = view.top / density
+                val x = viewLeft + event.x / density
+                val y = viewTop + event.y / density
+                web.evaluateJavascript(
+                    "window.__nuvioNativeTouch&&" +
+                        "window.__nuvioNativeTouch('" +
+                        action + "'," + x + "," + y + ")",
+                    null)
+            }
+            true
+        }
+        nativePlayer = player
+        nativeView = view
+        root.addView(view, FrameLayout.LayoutParams(0, 0))
+        return view
+    }
+
+    inner class NativePlayerBridge {
+        @JavascriptInterface
+        fun play(playId: Long, url: String, isHls: Int): Boolean {
+            if (!nativeHostAllowed()) return false
+            val uri = try { Uri.parse(url) } catch (e: Exception) {
+                return false
+            }
+            val scheme = (uri.scheme ?: "").lowercase()
+            if (scheme != "http" && scheme != "https" &&
+                scheme != "rtsp") {
+                return false
+            }
+            runOnUiThread {
+                nativePlayId = playId
+                val view = ensureNativePlayer()
+                val player = nativePlayer ?: return@runOnUiThread
+                val item = MediaItem.Builder()
+                    .setUri(uri)
+                    .apply {
+                        // Smart Stream Detection: tipo vem
+                        // da interface (extensao/MIME real
+                        // conhecido), Media3 escolhe a fonte.
+                        when (isHls) {
+                            1 -> setMimeType(
+                                "application/x-mpegURL")
+                            2 -> setMimeType(
+                                "application/dash+xml")
+                            3 -> setMimeType(
+                                "application/x-rtsp")
+                        }
+                    }
+                    .build()
+                player.setMediaItem(item)
+                player.playWhenReady = true
+                player.prepare()
+                if (nativeWantedVisible &&
+                    !officialInternalVisible()) {
+                    view.visibility = View.VISIBLE
+                    view.bringToFront()
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun stop() {
+            if (!nativeHostAllowed()) return
+            runOnUiThread {
+                nativeWantedVisible = false
+                nativeView?.visibility = View.GONE
+                nativePlayer?.stop()
+                nativePlayer?.clearMediaItems()
+            }
+        }
+
+        @JavascriptInterface
+        fun pause() {
+            if (!nativeHostAllowed()) return
+            runOnUiThread { nativePlayer?.pause() }
+        }
+
+        @JavascriptInterface
+        fun resume() {
+            if (!nativeHostAllowed()) return
+            runOnUiThread {
+                nativePlayer?.playWhenReady = true
+                nativePlayer?.play()
+            }
+        }
+
+        @JavascriptInterface
+        fun setVolume(volume: Double) {
+            if (!nativeHostAllowed()) return
+            runOnUiThread {
+                nativePlayer?.volume =
+                    volume.coerceIn(0.0, 1.0).toFloat()
+            }
+        }
+
+        @JavascriptInterface
+        fun setRect(
+            x: Int, y: Int, width: Int, height: Int,
+            dpr: Double, visible: Int
+        ) {
+            if (!nativeHostAllowed()) return
+            runOnUiThread {
+                val view = ensureNativePlayer()
+                val scale = if (dpr > 0.4 && dpr < 5.0) {
+                    dpr
+                } else {
+                    resources.displayMetrics.density.toDouble()
+                }
+                val params = FrameLayout.LayoutParams(
+                    (width * scale).toInt().coerceAtLeast(0),
+                    (height * scale).toInt().coerceAtLeast(0))
+                params.leftMargin = (x * scale).toInt()
+                params.topMargin = (y * scale).toInt()
+                view.layoutParams = params
+                nativeWantedVisible = visible == 1 &&
+                    width > 40 && height > 40
+                view.visibility = if (nativeWantedVisible &&
+                    !officialInternalVisible()) {
+                    View.VISIBLE
+                } else {
+                    View.GONE
+                }
+                if (view.visibility == View.VISIBLE) {
+                    view.bringToFront()
+                }
+            }
+        }
+    }
 
     inner class OfficialAppsBridge {
         @JavascriptInterface
@@ -301,6 +560,7 @@ class SiteActivity : AppCompatActivity() {
             officialWeb = view
             root.addView(panel, FrameLayout.LayoutParams(-1, -1))
         }
+        nativeView?.visibility = View.GONE
         officialTitle?.text = if (query.isBlank()) {
             "$title oficial · dentro do Nuvio Play"
         } else {
@@ -315,9 +575,23 @@ class SiteActivity : AppCompatActivity() {
     private fun closeOfficialInternal() {
         val panel = officialPanel ?: return
         if (panel.visibility != View.VISIBLE) return
-        officialWeb?.loadUrl("about:blank")
-        panel.visibility = View.GONE
+        // Destruir de verdade: WebView oficial guardada
+        // pesava na memoria e as teclas CH/midia morriam
+        // (officialWeb nunca voltava a null).
+        officialWeb?.let {
+            it.loadUrl("about:blank")
+            (it.parent as? ViewGroup)?.removeView(it)
+            it.destroy()
+        }
+        officialWeb = null
+        (panel.parent as? ViewGroup)?.removeView(panel)
+        officialPanel = null
+        officialTitle = null
         web.visibility = View.VISIBLE
+        if (nativeWantedVisible) {
+            nativeView?.visibility = View.VISIBLE
+            nativeView?.bringToFront()
+        }
         web.requestFocus()
     }
 
@@ -555,9 +829,9 @@ class SiteActivity : AppCompatActivity() {
         // versao anterior sem atualizar tudo.
         try {
             val prefs = getSharedPreferences("nuvio", MODE_PRIVATE)
-            if (prefs.getInt("cacheClearedFor", 0) < 224) {
+            if (prefs.getInt("cacheClearedFor", 0) < 225) {
                 web.clearCache(true)
-                prefs.edit().putInt("cacheClearedFor", 224).apply()
+                prefs.edit().putInt("cacheClearedFor", 225).apply()
             }
         } catch (e: Exception) { }
         web.setBackgroundColor(Color.parseColor("#04122E"))
@@ -581,7 +855,7 @@ class SiteActivity : AppCompatActivity() {
         settings.displayZoomControls = false
         settings.textZoom = 100
         settings.userAgentString =
-            settings.userAgentString + " NuvioPlayAPK/2.0.24"
+            settings.userAgentString + " NuvioPlayAPK/2.0.25"
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance()
             .setAcceptThirdPartyCookies(web, true)
@@ -724,6 +998,8 @@ class SiteActivity : AppCompatActivity() {
             OfficialAppsBridge(), "NuvioOfficialApps")
         web.addJavascriptInterface(RadioBridge(), "NuvioRadio")
         web.addJavascriptInterface(AutoGolBridge(), "NuvioAutoGol")
+        web.addJavascriptInterface(
+            NativePlayerBridge(), "NuvioNativePlayer")
         RadioService.stateListener = { json ->
             runOnUiThread {
                 web.evaluateJavascript(
@@ -752,7 +1028,7 @@ class SiteActivity : AppCompatActivity() {
     // pelo caminho normal do Android (sem duplicar).
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN &&
-            officialWeb == null) {
+            !officialInternalVisible()) {
             val key = when (event.keyCode) {
                 KeyEvent.KEYCODE_CHANNEL_UP -> "ChannelUp"
                 KeyEvent.KEYCODE_CHANNEL_DOWN -> "ChannelDown"
@@ -821,6 +1097,8 @@ class SiteActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        nativeWasPlaying = nativePlayer?.isPlaying == true
+        if (nativeWasPlaying) nativePlayer?.pause()
         // Com a radio nativa tocando, minimizar nao pode
         // congelar a pagina nem a reproducao: quem toca e
         // o servico, e a interface volta espelhando o
@@ -837,10 +1115,21 @@ class SiteActivity : AppCompatActivity() {
             ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         }
         web.onResume()
+        if (nativeWasPlaying) {
+            nativeWasPlaying = false
+            nativePlayer?.play()
+        }
     }
 
     override fun onDestroy() {
         RadioService.stateListener = null
+        nativeView?.let {
+            (it.parent as? ViewGroup)?.removeView(it)
+            it.player = null
+        }
+        nativeView = null
+        nativePlayer?.release()
+        nativePlayer = null
         officialWeb?.let {
             (it.parent as? ViewGroup)?.removeView(it)
             it.destroy()
