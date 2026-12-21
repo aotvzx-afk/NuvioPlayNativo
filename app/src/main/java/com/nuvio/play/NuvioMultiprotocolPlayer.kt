@@ -5,7 +5,6 @@ import android.graphics.Color
 import android.net.Uri
 import android.view.MotionEvent
 import android.view.View
-import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -83,7 +82,10 @@ object NuvioStreamDetector {
                 NuvioProtocol.HLS
             type.contains("dash+xml") -> NuvioProtocol.DASH
             type.contains("mp2t") || type.contains("mpeg-ts") ||
-                type.contains("video/ts") ->
+                type.contains("video/ts") ||
+                type.contains("video/mp4") ->
+                // ProgressiveMediaSource: TsExtractor e
+                // Mp4Extractor decidem pelo conteudo real.
                 NuvioProtocol.MPEG_TS
             else -> NuvioProtocol.UNKNOWN
         }
@@ -96,6 +98,12 @@ object NuvioStreamDetector {
             bytes, 0, minOf(length, 64), Charsets.UTF_8)
             .trimStart('﻿', ' ', '\n', '\r', '\t')
         if (head.startsWith("#EXTM3U")) return NuvioProtocol.HLS
+        // Infinix: variante .ts entrega MP4 (ftyp/mdat).
+        // Progressive abre; nao e HLS nem TS de verdade.
+        if (length >= 8 &&
+            String(bytes, 4, 4, Charsets.US_ASCII) == "ftyp") {
+            return NuvioProtocol.MPEG_TS
+        }
         if (length >= 189 &&
             bytes[0] == 0x47.toByte() &&
             bytes[188] == 0x47.toByte()) {
