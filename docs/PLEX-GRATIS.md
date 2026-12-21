@@ -21,5 +21,5 @@ Data: 2026-12-20
 ## Limites honestos
 
 - Reprodução/DRM e controle remoto dentro da WebView ainda precisam da confirmação de Ezequiel no aparelho/TV.
-- O APK 2.0.23 ainda precisa ser compilado/hospedado no fluxo normal; até lá, o ícone mostra o aviso interno de atualização.
+- APK 2.0.23 compilado no GitHub Actions e publicado em 2026-12-20 21:25 America/Bahia (7.137.926 bytes, sha256 `84a3263b70b23920542608e59d77d37582941a5c82fd804cc40ebc144ba35aa0`); versões hospedadas anteriores excluídas. Link: https://nuvio-play.aotvzx.workers.dev/baixar?v=2.0.23 — confirmação no aparelho pendente.
 - Backup/reversão: `~/workspace/nuvio-play-cloudflare/backup-20261220-pre-plex-gratis/REVERTER.md`.
