@@ -59,7 +59,7 @@ class SiteActivity : AppCompatActivity() {
         fun open(id: String): Boolean {
             val clean = id.lowercase()
             if (clean != "youtube" && clean != "spotify" &&
-                clean != "xvideos") {
+                clean != "plex" && clean != "xvideos") {
                 return false
             }
             runOnUiThread { openOfficialInternal(clean) }
@@ -93,6 +93,9 @@ class SiteActivity : AppCompatActivity() {
         id: String, query: String = ""
     ): String {
         val cleanQuery = query.trim().take(120)
+        if (id == "plex") {
+            return "https://watch.plex.tv/pt-BR/on-demand"
+        }
         if (id == "xvideos") {
             return "https://www.xvideos.com/"
         }
@@ -127,6 +130,7 @@ class SiteActivity : AppCompatActivity() {
         return h == "youtube.com" || h.endsWith(".youtube.com") ||
             h == "youtu.be" || h == "spotify.com" ||
             h.endsWith(".spotify.com") ||
+            h == "plex.tv" || h.endsWith(".plex.tv") ||
             h == "xvideos.com" || h.endsWith(".xvideos.com")
     }
 
@@ -241,6 +245,7 @@ class SiteActivity : AppCompatActivity() {
     private fun openOfficialInternal(id: String, query: String = "") {
         val title = when (id) {
             "youtube" -> "YouTube"
+            "plex" -> "Plex"
             "xvideos" -> "XVideos"
             else -> "Spotify"
         }
@@ -564,7 +569,7 @@ class SiteActivity : AppCompatActivity() {
         settings.displayZoomControls = false
         settings.textZoom = 100
         settings.userAgentString =
-            settings.userAgentString + " NuvioPlayAPK/2.0.22"
+            settings.userAgentString + " NuvioPlayAPK/2.0.23"
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance()
             .setAcceptThirdPartyCookies(web, true)
@@ -589,6 +594,7 @@ class SiteActivity : AppCompatActivity() {
                         openOfficialInternal(
                             when {
                                 host.contains("spotify") -> "spotify"
+                                host.contains("plex.tv") -> "plex"
                                 host.contains("xvideos") -> "xvideos"
                                 else -> "youtube"
                             })
