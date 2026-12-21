@@ -106,16 +106,16 @@ class SiteActivity : AppCompatActivity() {
     private fun ensureNativePlayer(): PlayerView {
         nativeView?.let { return it }
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(4000, 20000, 1000, 2000)
-            .setTargetBufferBytes(24 * 1024 * 1024)
+            .setBufferDurationsMs(2500, 12000, 500, 1000)
+            .setTargetBufferBytes(16 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .setBackBuffer(0, false)
             .build()
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("NuvioPlay/2.0.25")
+            .setUserAgent("NuvioPlay/2.0.26")
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(8000)
-            .setReadTimeoutMs(8000)
+            .setConnectTimeoutMs(5000)
+            .setReadTimeoutMs(5000)
         val trackSelector = DefaultTrackSelector(this)
         trackSelector.setParameters(
             trackSelector.buildUponParameters()
@@ -156,17 +156,16 @@ class SiteActivity : AppCompatActivity() {
                         error.errorCode))
             }
 
-            override fun onVideoSizeChanged(
-                videoSize: VideoSize
-            ) {
-                if (videoSize.width > 0) {
-                    nativeEvent("firstFrame")
-                }
-            }
+            // Tamanho do video nao e frame renderizado:
+            // Carregando so some em onRenderedFirstFrame.
         })
         val view = PlayerView(this)
         view.player = player
         view.useController = false
+        // Logo/artwork do canal nunca vira fundo gigante
+        // cobrindo o video (foto dono 20/12 23:54).
+        view.useArtwork = false
+        view.defaultArtwork = null
         view.resizeMode =
             AspectRatioFrameLayout.RESIZE_MODE_FIT
         view.keepScreenOn = true
@@ -830,9 +829,9 @@ class SiteActivity : AppCompatActivity() {
         // versao anterior sem atualizar tudo.
         try {
             val prefs = getSharedPreferences("nuvio", MODE_PRIVATE)
-            if (prefs.getInt("cacheClearedFor", 0) < 225) {
+            if (prefs.getInt("cacheClearedFor", 0) < 226) {
                 web.clearCache(true)
-                prefs.edit().putInt("cacheClearedFor", 225).apply()
+                prefs.edit().putInt("cacheClearedFor", 226).apply()
             }
         } catch (e: Exception) { }
         web.setBackgroundColor(Color.parseColor("#04122E"))
@@ -856,7 +855,7 @@ class SiteActivity : AppCompatActivity() {
         settings.displayZoomControls = false
         settings.textZoom = 100
         settings.userAgentString =
-            settings.userAgentString + " NuvioPlayAPK/2.0.25"
+            settings.userAgentString + " NuvioPlayAPK/2.0.26"
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance()
             .setAcceptThirdPartyCookies(web, true)
