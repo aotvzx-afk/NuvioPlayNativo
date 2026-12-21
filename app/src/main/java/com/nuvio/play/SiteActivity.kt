@@ -120,7 +120,8 @@ class SiteActivity : AppCompatActivity() {
         trackSelector.setParameters(
             trackSelector.buildUponParameters()
                 .setPreferredAudioLanguage("pt")
-                .setForceHighestSupportedBitrate(false))
+                .setForceHighestSupportedBitrate(false)
+                .build())
         val player = ExoPlayer.Builder(this)
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
