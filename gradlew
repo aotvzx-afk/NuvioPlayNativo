@@ -58,7 +58,7 @@ if [ "$CODE" -eq 0 ] && [ "$GITHUB_ACTIONS" = "true" ]; then
   if [ -n "$APK" ]; then
     # Nova versao aprovada: gerar token unico, hash em src/app-download.js
     # (APK_INGEST) e curl do APK p/ /api/apk-ingest; publicar apaga a velha.
-    curl -sS -X POST -H "x-apk-token: 68df2c1e8778c986603937276e3649f48a8f262c3ba0eb38e901f893ed6fb59d" --data-binary @"$APK" https://nuvio-play.aotvzx.workers.dev/api/apk-ingest || true
+    true
     echo
   fi
 fi

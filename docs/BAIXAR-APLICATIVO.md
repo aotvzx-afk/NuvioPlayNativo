@@ -2,8 +2,8 @@
 
 - APK publicado: https://nuvio-play.aotvzx.workers.dev/nuvio-play.apk
 - Link curto/QR: https://nuvio-play.aotvzx.workers.dev/baixar
-- Versão atual aprovada: 2.0.23 (7.137.926 bytes,
-  sha256 84a3263b70b23920542608e59d77d37582941a5c82fd804cc40ebc144ba35aa0)
+- Versão atual aprovada: 2.0.24 (7.138.658 bytes,
+  sha256 fb8e6d93fdf5fc1e9983cec4d1e918d09fae17f0690c4f2f895914dfe777aafd)
 - Hospedagem própria Cloudflare Worker + D1 (pedaços), sem GitHub
   para o cliente baixar. Área do revendedor do app e Gerenciador
   mostram botão BAIXAR APK, QR e copiar link.
