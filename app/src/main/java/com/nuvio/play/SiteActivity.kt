@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -548,6 +549,17 @@ class SiteActivity : AppCompatActivity() {
         root = FrameLayout(this)
         root.setBackgroundColor(Color.parseColor("#04122E"))
         web = WebView(this)
+        // Atualizacao por cima: limpa so cache HTTP uma vez por
+        // versao do APK. DOM storage (MAC, favoritos, sessao)
+        // fica intacto; era o cache velho que segurava a
+        // versao anterior sem atualizar tudo.
+        try {
+            val prefs = getSharedPreferences("nuvio", MODE_PRIVATE)
+            if (prefs.getInt("cacheClearedFor", 0) < 224) {
+                web.clearCache(true)
+                prefs.edit().putInt("cacheClearedFor", 224).apply()
+            }
+        } catch (e: Exception) { }
         web.setBackgroundColor(Color.parseColor("#04122E"))
         web.isFocusable = true
         web.isFocusableInTouchMode = true
@@ -569,7 +581,7 @@ class SiteActivity : AppCompatActivity() {
         settings.displayZoomControls = false
         settings.textZoom = 100
         settings.userAgentString =
-            settings.userAgentString + " NuvioPlayAPK/2.0.23"
+            settings.userAgentString + " NuvioPlayAPK/2.0.24"
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance()
             .setAcceptThirdPartyCookies(web, true)
@@ -732,6 +744,43 @@ class SiteActivity : AppCompatActivity() {
         try {
             AutoGolAlarmManager.rescheduleAll(this)
         } catch (e: Exception) { }
+    }
+
+    // Controles TV Box/retroprojetor: CH, media, menu/guia e
+    // coloridas nem sempre chegam ao WebView como keydown.
+    // Entrega uma vez ao site; setas/OK/Voltar/volume seguem
+    // pelo caminho normal do Android (sem duplicar).
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN &&
+            officialWeb == null) {
+            val key = when (event.keyCode) {
+                KeyEvent.KEYCODE_CHANNEL_UP -> "ChannelUp"
+                KeyEvent.KEYCODE_CHANNEL_DOWN -> "ChannelDown"
+                KeyEvent.KEYCODE_MEDIA_PLAY -> "MediaPlay"
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> "MediaPause"
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> "MediaPlayPause"
+                KeyEvent.KEYCODE_MEDIA_STOP -> "MediaStop"
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> "MediaFastForward"
+                KeyEvent.KEYCODE_MEDIA_REWIND -> "MediaRewind"
+                KeyEvent.KEYCODE_MEDIA_NEXT -> "MediaTrackNext"
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS -> "MediaTrackPrevious"
+                KeyEvent.KEYCODE_MENU -> "ContextMenu"
+                KeyEvent.KEYCODE_GUIDE -> "Guide"
+                KeyEvent.KEYCODE_PROG_RED -> "ColorRed"
+                KeyEvent.KEYCODE_PROG_GREEN -> "ColorGreen"
+                KeyEvent.KEYCODE_PROG_YELLOW -> "ColorYellow"
+                KeyEvent.KEYCODE_PROG_BLUE -> "ColorBlue"
+                else -> ""
+            }
+            if (key.isNotEmpty() && ::web.isInitialized) {
+                web.evaluateJavascript(
+                    "document.dispatchEvent(new KeyboardEvent(" +
+                    "'keydown',{key:'" + key + "',bubbles:true}))",
+                    null)
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun showRetry() {
