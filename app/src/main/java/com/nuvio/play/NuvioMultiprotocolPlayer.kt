@@ -18,7 +18,6 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.extractor.DefaultExtractorsFactory
-import androidx.media3.extractor.ts.TsExtractor
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import java.net.HttpURLConnection
@@ -310,9 +309,7 @@ class NuvioMultiprotocolPlayer(
                 .createMediaSource(item)
             else -> ProgressiveMediaSource.Factory(
                 http,
-                DefaultExtractorsFactory()
-                    .setTsExtractorFlags(
-                        TsExtractor.FLAG_ALLOW_NON_IDR_KEYFRAMES))
+                DefaultExtractorsFactory())
                 .createMediaSource(item)
         }
     }
