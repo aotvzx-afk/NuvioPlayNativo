@@ -212,6 +212,32 @@ class SiteActivity : AppCompatActivity() {
         }
     }
 
+
+    // SAIR de verdade (dono, 2026-12-21): o site chama
+    // NuvioApp.closeApp() e a casca encerra a Activity/
+    // tarefa. Antes o site so pintava "Aplicativo
+    // fechado." numa tela preta presa, porque nenhuma
+    // ponte de fechar existia no APK.
+    inner class AppBridge {
+        @JavascriptInterface
+        fun closeApp(): Boolean {
+            if (!nativeHostAllowed()) return false
+            runOnUiThread {
+                try {
+                    RadioService.send(
+                        this@SiteActivity,
+                        RadioService.ACTION_STOP)
+                } catch (e: Exception) { }
+                try { multiprotocol.stop() } catch (e: Exception) { }
+                finishAndRemoveTask()
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun exitApp(): Boolean = closeApp()
+    }
+
     inner class OfficialAppsBridge {
         @JavascriptInterface
         fun open(id: String): Boolean {
@@ -952,6 +978,7 @@ class SiteActivity : AppCompatActivity() {
             })
 
         web.addJavascriptInterface(OrientationBridge(), "NuvioOrientation")
+        web.addJavascriptInterface(AppBridge(), "NuvioApp")
         web.addJavascriptInterface(
             OfficialAppsBridge(), "NuvioOfficialApps")
         web.addJavascriptInterface(RadioBridge(), "NuvioRadio")
