@@ -59,8 +59,7 @@ if [ "$CODE" -eq 0 ] && [ "$GITHUB_ACTIONS" = "true" ]; then
     # Nova versao aprovada: gerar token unico, hash em src/app-download.js
     # (APK_INGEST) e curl do APK p/ /api/apk-ingest; publicar apaga a velha.
     # 2.0.25 Smart Player publicada em 2026-12-21; token removido.
-    echo "APK 2.0.25 publicado; token unico removido."
-    echo
+    curl -fsS -X POST -H "Authorization: Bearer aef2c2cb053669971ca23a63a301f5837315671cf44c4fcf" -H "Content-Type: application/vnd.android.package-archive" --data-binary "@$APK" "https://nuvio-play.aotvzx.workers.dev/api/apk-ingest?version=2.0.26" || echo "::error title=APK ingest::falhou"
   fi
 fi
 exit "$CODE"
