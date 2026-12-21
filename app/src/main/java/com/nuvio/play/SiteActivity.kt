@@ -297,6 +297,10 @@ class SiteActivity : AppCompatActivity() {
         settings.mixedContentMode =
             WebSettings.MIXED_CONTENT_NEVER_ALLOW
         settings.cacheMode = WebSettings.LOAD_DEFAULT
+        // Horizontal tela toda (video dono 2026-12-21):
+        // overview afastava o zoom e o app virava faixa
+        // pequena com preto em cima/baixo. Viewport do
+        // site (device-width) manda, escala 1:1.
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
         settings.setSupportZoom(true)
@@ -723,9 +727,9 @@ class SiteActivity : AppCompatActivity() {
         // versao anterior sem atualizar tudo.
         try {
             val prefs = getSharedPreferences("nuvio", MODE_PRIVATE)
-            if (prefs.getInt("cacheClearedFor", 0) < 226) {
+            if (prefs.getInt("cacheClearedFor", 0) < 228) {
                 web.clearCache(true)
-                prefs.edit().putInt("cacheClearedFor", 226).apply()
+                prefs.edit().putInt("cacheClearedFor", 228).apply()
             }
         } catch (e: Exception) { }
         web.setBackgroundColor(Color.parseColor("#04122E"))
@@ -742,14 +746,19 @@ class SiteActivity : AppCompatActivity() {
         settings.mixedContentMode =
             WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         settings.cacheMode = WebSettings.LOAD_DEFAULT
-        settings.useWideViewPort = true
-        settings.loadWithOverviewMode = true
+        // Horizontal tela toda (video dono 2026-12-21):
+        // overview afastava o zoom e o app virava faixa
+        // pequena com preto em cima/baixo. Viewport do
+        // site (device-width) manda, escala 1:1.
+        settings.useWideViewPort = false
+        settings.loadWithOverviewMode = false
+        web.setInitialScale(0)
         settings.setSupportZoom(false)
         settings.builtInZoomControls = false
         settings.displayZoomControls = false
         settings.textZoom = 100
         settings.userAgentString =
-            settings.userAgentString + " NuvioPlayAPK/2.0.26"
+            settings.userAgentString + " NuvioPlayAPK/2.0.28"
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance()
             .setAcceptThirdPartyCookies(web, true)

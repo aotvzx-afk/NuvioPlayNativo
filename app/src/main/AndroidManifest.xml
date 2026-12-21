@@ -31,8 +31,9 @@
             android:name=".SiteActivity"
             android:exported="true"
             android:screenOrientation="landscape"
-            android:resizeableActivity="false"
-            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout"
+            android:resizeableActivity="true"
+            android:maxAspectRatio="2.5"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden"
             android:launchMode="singleTask">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
