@@ -343,9 +343,9 @@ class NuvioMultiprotocolPlayer(
             // stall por segmento ainda nao publicado.
             .setLiveConfiguration(
                 MediaItem.LiveConfiguration.Builder()
-                    .setTargetLiveOffsetMs(10000)
-                    .setMinLiveOffsetMs(6000)
-                    .setMaxLiveOffsetMs(20000)
+                    .setTargetOffsetMs(10000)
+                    .setMinOffsetMs(6000)
+                    .setMaxOffsetMs(20000)
                     .setMinPlaybackSpeed(0.97f)
                     .setMaxPlaybackSpeed(1.03f)
                     .build())
