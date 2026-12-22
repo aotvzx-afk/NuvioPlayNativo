@@ -53,7 +53,6 @@ class SiteActivity : AppCompatActivity() {
     // entrega ao aplicativo instalado nem ao navegador.
     private var officialWeb: WebView? = null
     private var officialPanel: LinearLayout? = null
-    private var officialTitle: TextView? = null
     // MODULO MULTIPROTOCOLO IPTV - HLS + MPEG-TS
     // (dono, 21/12/2026): player antigo de canais
     // excluido; canal ao vivo toca no modulo novo
@@ -434,12 +433,6 @@ class SiteActivity : AppCompatActivity() {
     }
 
     private fun openOfficialInternal(id: String, query: String = "") {
-        val title = when (id) {
-            "youtube" -> "YouTube"
-            "plex" -> "Plex"
-            "xvideos" -> "XVideos"
-            else -> "Spotify"
-        }
         var panel = officialPanel
         var view = officialWeb
         if (panel == null || view == null) {
@@ -461,11 +454,9 @@ class SiteActivity : AppCompatActivity() {
             back.setOnClickListener {
                 closeOfficialInternal()
             }
-            val label = TextView(this)
-            label.setTextColor(Color.WHITE)
-            label.textSize = 18f
-            label.setPadding(18, 0, 0, 0)
-            officialTitle = label
+            // Sem faixa de informacoes (dono, 2026-12-22):
+            // so VOLTAR e recarregar na barra.
+            val spacer = View(this)
             val reload = Button(this)
             reload.text = "⟳"
             reload.contentDescription = "Recarregar"
@@ -478,7 +469,7 @@ class SiteActivity : AppCompatActivity() {
             bar.addView(back, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT))
-            bar.addView(label, LinearLayout.LayoutParams(
+            bar.addView(spacer, LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             bar.addView(reload, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -492,11 +483,6 @@ class SiteActivity : AppCompatActivity() {
             root.addView(panel, FrameLayout.LayoutParams(-1, -1))
         }
         nativeView?.visibility = View.GONE
-        officialTitle?.text = if (query.isBlank()) {
-            "$title oficial · dentro do Nuvio Play"
-        } else {
-            "$title · ${query.take(48)}"
-        }
         panel.visibility = View.VISIBLE
         panel.bringToFront()
         view.loadUrl(officialUrl(id, query))
@@ -517,7 +503,6 @@ class SiteActivity : AppCompatActivity() {
         officialWeb = null
         (panel.parent as? ViewGroup)?.removeView(panel)
         officialPanel = null
-        officialTitle = null
         web.visibility = View.VISIBLE
         if (nativeWantedVisible) {
             nativeView?.visibility = View.VISIBLE
