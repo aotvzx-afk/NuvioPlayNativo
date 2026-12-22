@@ -4,8 +4,6 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
-import android.os.Build
 import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
@@ -56,8 +54,6 @@ class SiteActivity : AppCompatActivity() {
     private var officialWeb: WebView? = null
     private var officialPanel: LinearLayout? = null
     private var officialTitle: TextView? = null
-    private var officialId: String = ""
-    private var officialKeySoundAt = 0L
     // MODULO MULTIPROTOCOLO IPTV - HLS + MPEG-TS
     // (dono, 21/12/2026): player antigo de canais
     // excluido; canal ao vivo toca no modulo novo
@@ -156,6 +152,13 @@ class SiteActivity : AppCompatActivity() {
                 nativeView?.visibility = View.GONE
                 multiprotocol.stop()
             }
+        }
+
+        @JavascriptInterface
+        fun recover(): Boolean {
+            if (!nativeHostAllowed()) return false
+            runOnUiThread { multiprotocol.recover() }
+            return true
         }
 
         @JavascriptInterface
@@ -318,9 +321,7 @@ class SiteActivity : AppCompatActivity() {
             h == "xvideos.com" || h.endsWith(".xvideos.com")
     }
 
-    private fun configureOfficialWeb(
-        view: WebView, id: String = ""
-    ) {
+    private fun configureOfficialWeb(view: WebView) {
         val settings = view.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
@@ -346,17 +347,7 @@ class SiteActivity : AppCompatActivity() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance()
             .setAcceptThirdPartyCookies(view, true)
-        view.setBackgroundColor(Color.parseColor(
-            if (id == "youtube") "#000000" else "#04122E"))
-        // YouTube TV Mode: pede tema escuro a pagina oficial
-        // quando a WebView suporta. Sem injetar CSS/JS no
-        // conteudo cross-origin e sem tocar login/DRM; se a
-        // pagina ignorar, vale o tema da conta/sistema.
-        if (id == "youtube" &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            @Suppress("DEPRECATION")
-            settings.forceDark = WebSettings.FORCE_DARK_ON
-        }
+        view.setBackgroundColor(Color.parseColor("#04122E"))
         view.isFocusable = true
         view.isFocusableInTouchMode = true
         view.webViewClient = object : WebViewClient() {
@@ -449,26 +440,24 @@ class SiteActivity : AppCompatActivity() {
             "xvideos" -> "XVideos"
             else -> "Spotify"
         }
-        officialId = id
         var panel = officialPanel
         var view = officialWeb
         if (panel == null || view == null) {
             panel = LinearLayout(this)
             panel.orientation = LinearLayout.VERTICAL
-            panel.setBackgroundColor(Color.parseColor(
-                if (id == "youtube") "#000000" else "#04122E"))
+            panel.setBackgroundColor(
+                Color.parseColor("#04122E"))
             val bar = LinearLayout(this)
             bar.orientation = LinearLayout.HORIZONTAL
             bar.gravity = Gravity.CENTER_VERTICAL
             bar.setPadding(12, 8, 12, 8)
-            bar.setBackgroundColor(Color.parseColor(
-                if (id == "youtube") "#161616" else "#07265C"))
+            bar.setBackgroundColor(
+                Color.parseColor("#07265C"))
             val back = Button(this)
             back.text = "← VOLTAR AO NUVIO"
             back.setTextColor(Color.WHITE)
-            back.setBackgroundColor(Color.parseColor(
-                if (id == "youtube") "#272727" else "#005FC4"))
-            styleOfficialButton(back, id)
+            back.setBackgroundColor(
+                Color.parseColor("#005FC4"))
             back.setOnClickListener {
                 closeOfficialInternal()
             }
@@ -481,9 +470,8 @@ class SiteActivity : AppCompatActivity() {
             reload.text = "⟳"
             reload.contentDescription = "Recarregar"
             reload.setTextColor(Color.WHITE)
-            reload.setBackgroundColor(Color.parseColor(
-                if (id == "youtube") "#272727" else "#005FC4"))
-            styleOfficialButton(reload, id)
+            reload.setBackgroundColor(
+                Color.parseColor("#005FC4"))
             reload.setOnClickListener {
                 officialWeb?.reload()
             }
@@ -496,7 +484,7 @@ class SiteActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT))
             view = WebView(this)
-            configureOfficialWeb(view, id)
+            configureOfficialWeb(view)
             panel.addView(bar, LinearLayout.LayoutParams(-1, -2))
             panel.addView(view, LinearLayout.LayoutParams(-1, 0, 1f))
             officialPanel = panel
@@ -515,41 +503,6 @@ class SiteActivity : AppCompatActivity() {
         view.requestFocus()
     }
 
-    // Foco luminoso da casca (Voltar/Recarregar): borda
-    // clara + amplia sutil, sem deslocar vizinhos.
-    private fun styleOfficialButton(button: Button, id: String) {
-        button.isFocusable = true
-        button.isFocusableInTouchMode = true
-        val base = if (id == "youtube") "#272727" else "#005FC4"
-        fun bg(focused: Boolean) = GradientDrawable().apply {
-            cornerRadius = 18f
-            setColor(Color.parseColor(
-                if (focused && id == "youtube") "#3d3d3d" else base))
-            if (focused) setStroke(
-                4, Color.parseColor(
-                    if (id == "youtube") "#FFFFFF" else "#19D7FF"))
-        }
-        button.background = bg(false)
-        button.setOnFocusChangeListener { _, focused ->
-            button.background = bg(focused)
-            button.animate()
-                .scaleX(if (focused) 1.05f else 1f)
-                .scaleY(if (focused) 1.05f else 1f)
-                .setDuration(140).start()
-            if (focused) playOfficialKeySound(button)
-        }
-    }
-
-    private fun playOfficialKeySound(view: View) {
-        val now = System.currentTimeMillis()
-        if (now - officialKeySoundAt < 90) return
-        officialKeySoundAt = now
-        try {
-            view.playSoundEffect(
-                android.view.SoundEffectConstants.CLICK)
-        } catch (e: Exception) { }
-    }
-
     private fun closeOfficialInternal() {
         val panel = officialPanel ?: return
         if (panel.visibility != View.VISIBLE) return
@@ -565,7 +518,6 @@ class SiteActivity : AppCompatActivity() {
         (panel.parent as? ViewGroup)?.removeView(panel)
         officialPanel = null
         officialTitle = null
-        officialId = ""
         web.visibility = View.VISIBLE
         if (nativeWantedVisible) {
             nativeView?.visibility = View.VISIBLE
@@ -838,6 +790,20 @@ class SiteActivity : AppCompatActivity() {
         settings.builtInZoomControls = false
         settings.displayZoomControls = false
         settings.textZoom = 100
+        // NU FAST PLAYER 2.0 (WebView): aceleracao de
+        // hardware explicita na vista principal, sem
+        // pre-raster fora da tela (memoria) e prioridade
+        // de renderizacao alta enquanto assiste. Canal ao
+        // vivo continua no Media3 nativo; isto vale para
+        // interface e para o fallback web do player.
+        web.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            web.setRendererPriorityPolicy(
+                WebView.RENDERER_PRIORITY_IMPORTANT, true)
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 23) {
+            settings.offscreenPreRaster = false
+        }
         settings.userAgentString =
             settings.userAgentString + " NuvioPlayAPK/2.0.28"
         CookieManager.getInstance().setAcceptCookie(true)
@@ -1012,21 +978,6 @@ class SiteActivity : AppCompatActivity() {
     // Entrega uma vez ao site; setas/OK/Voltar/volume seguem
     // pelo caminho normal do Android (sem duplicar).
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        // YouTube TV Mode: setas/OK seguem para a pagina
-        // oficial (foco interno dela); aqui so o som curto
-        // de selecao, sem repetir com tecla segurada.
-        if (officialInternalVisible() && officialId == "youtube" &&
-            event.action == KeyEvent.ACTION_DOWN &&
-            event.repeatCount == 0 &&
-            event.keyCode in intArrayOf(
-                KeyEvent.KEYCODE_DPAD_UP,
-                KeyEvent.KEYCODE_DPAD_DOWN,
-                KeyEvent.KEYCODE_DPAD_LEFT,
-                KeyEvent.KEYCODE_DPAD_RIGHT,
-                KeyEvent.KEYCODE_DPAD_CENTER,
-                KeyEvent.KEYCODE_ENTER)) {
-            officialWeb?.let { playOfficialKeySound(it) }
-        }
         if (event.action == KeyEvent.ACTION_DOWN &&
             !officialInternalVisible()) {
             val key = when (event.keyCode) {

@@ -3,6 +3,8 @@ package com.nuvio.play
 import android.content.Context
 import android.graphics.Color
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
 import androidx.media3.common.MediaItem
@@ -10,6 +12,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.hls.HlsMediaSource
@@ -130,6 +133,27 @@ class NuvioMultiprotocolPlayer(
     private var triedAlternate = false
     private var hadFirstFrame = false
     private var generation = 0
+    // DEEP PLAYER: frames realmente renderizados. Audio
+    // seguindo com imagem congelada = posicao avanca e
+    // este contador para; o JS recebe heartbeat 2s.
+    @Volatile private var renderedFrames = 0L
+    private val heartbeat = Handler(Looper.getMainLooper())
+    private val heartbeatTick = object : Runnable {
+        override fun run() {
+            val exo = player ?: return
+            onEvent(
+                JSONObject()
+                    .put("playId", playId)
+                    .put("type", "progress")
+                    .put("frames", renderedFrames)
+                    .put("positionMs", exo.currentPosition)
+                    .put("bufferedMs", exo.totalBufferedDuration)
+                    .put("isPlaying", exo.isPlaying)
+                    .put("state", exo.playbackState)
+                    .put("protocol", currentProtocol.name))
+            heartbeat.postDelayed(this, 2000)
+        }
+    }
     private val probePool = Executors.newSingleThreadExecutor()
     // Configuracao por servidor: host -> headers ja usados.
     private val serverHeaders =
@@ -153,7 +177,7 @@ class NuvioMultiprotocolPlayer(
     ): DefaultHttpDataSource.Factory {
         val factory = DefaultHttpDataSource.Factory()
             .setUserAgent(
-                headers["User-Agent"] ?: "NuvioPlay/2.0.27")
+                headers["User-Agent"] ?: "NuvioPlay/2.0.31")
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(5000)
             .setReadTimeoutMs(5000)
@@ -168,9 +192,13 @@ class NuvioMultiprotocolPlayer(
 
     fun ensureView(): PlayerView {
         view?.let { return it }
+        // Buffer estavel p/ retroprojetor fraco: comeca
+        // rapido (0,8s), mantem colchao de 8-30s e depois
+        // de travar so retoma com 1,5s guardados (igual NOVA), em vez
+        // de voltar com 1s e congelar de novo em ciclo.
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(2500, 12000, 500, 1000)
-            .setTargetBufferBytes(16 * 1024 * 1024)
+            .setBufferDurationsMs(8000, 30000, 800, 1500)
+            .setTargetBufferBytes(20 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .setBackBuffer(0, false)
             .build()
@@ -179,11 +207,24 @@ class NuvioMultiprotocolPlayer(
             trackSelector.buildUponParameters()
                 .setPreferredAudioLanguage("pt")
                 .setForceHighestSupportedBitrate(false)
+                // Teto 1080p: ABR nao sobe p/ 4K que o
+                // decoder do projetor nao sustenta (audio
+                // segue, imagem congela). Troca de codec/
+                // mime no meio forca reinit do decoder:
+                // desligada p/ nao congelar na adaptacao.
+                .setMaxVideoSize(1920, 1080)
+                .setAllowVideoMixedMimeTypeAdaptiveness(false)
+                .setAllowVideoNonSeamlessAdaptiveness(false)
                 .build())
-        val exo = ExoPlayer.Builder(context)
+        val renderers = DefaultRenderersFactory(context)
+            .setEnableDecoderFallback(true)
+        val exo = ExoPlayer.Builder(context, renderers)
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
             .build()
+        exo.setVideoFrameMetadataListener { _, _, _, _ ->
+            renderedFrames++
+        }
         exo.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_BUFFERING) {
@@ -297,7 +338,18 @@ class NuvioMultiprotocolPlayer(
     private fun mediaSource(
         uri: Uri, protocol: NuvioProtocol
     ): MediaSource {
-        val item = MediaItem.Builder().setUri(uri).build()
+        val item = MediaItem.Builder().setUri(uri)
+            // Ao vivo longe da borda: alvo 10s atras evita
+            // stall por segmento ainda nao publicado.
+            .setLiveConfiguration(
+                MediaItem.LiveConfiguration.Builder()
+                    .setTargetLiveOffsetMs(10000)
+                    .setMinLiveOffsetMs(6000)
+                    .setMaxLiveOffsetMs(20000)
+                    .setMinPlaybackSpeed(0.97f)
+                    .setMaxPlaybackSpeed(1.03f)
+                    .build())
+            .build()
         val http = httpFactory(currentHeaders)
         return when (protocol) {
             NuvioProtocol.HLS -> HlsMediaSource.Factory(http)
@@ -390,6 +442,7 @@ class NuvioMultiprotocolPlayer(
             return false
         }
         playId = id
+        renderedFrames = 0
         currentUri = uri
         triedAlternate = false
         hadFirstFrame = false
@@ -402,6 +455,8 @@ class NuvioMultiprotocolPlayer(
             serverHeaders[serverKey] = headers
         }
         ensureView()
+        heartbeat.removeCallbacks(heartbeatTick)
+        heartbeat.postDelayed(heartbeatTick, 2000)
         val protocol = NuvioStreamDetector.detect(uri, hint)
         if (protocol == NuvioProtocol.UNKNOWN) {
             probe(uri, gen) { detected ->
@@ -418,8 +473,26 @@ class NuvioMultiprotocolPlayer(
         return true
     }
 
+    // Recuperacao leve: volta p/ borda ao vivo sem
+    // derrubar a conexao nem trocar de canal/caminho.
+    fun recover(): Boolean {
+        val exo = player ?: return false
+        return try {
+            if (exo.playbackState == Player.STATE_IDLE ||
+                exo.playbackState == Player.STATE_ENDED) {
+                exo.prepare()
+            } else if (exo.isCurrentMediaItemLive) {
+                exo.seekToDefaultPosition()
+            }
+            exo.playWhenReady = true
+            exo.play()
+            true
+        } catch (e: Exception) { false }
+    }
+
     fun stop() {
         generation++
+        heartbeat.removeCallbacks(heartbeatTick)
         view?.visibility = View.GONE
         player?.stop()
         player?.clearMediaItems()
@@ -440,6 +513,7 @@ class NuvioMultiprotocolPlayer(
 
     fun release() {
         generation++
+        heartbeat.removeCallbacks(heartbeatTick)
         player?.release()
         player = null
         view = null
