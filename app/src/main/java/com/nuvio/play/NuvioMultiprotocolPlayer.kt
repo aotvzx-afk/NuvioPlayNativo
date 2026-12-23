@@ -1,5 +1,6 @@
 package com.nuvio.play
 
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Color
 import android.net.Uri
@@ -7,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -29,8 +31,11 @@ import java.util.concurrent.Executors
 import org.json.JSONObject
 
 /**
- * MODULO MULTIPROTOCOLO IPTV - HLS + MPEG-TS
- * (IPTV Player Ultra Light, marca Nuvio, dono 21/12/2026).
+ * NUVIO SMART PLAYER 2.0 - MODULO MULTIPROTOCOLO IPTV
+ * HLS + MPEG-TS (marca Nuvio, dono 21/12/2026; ajuste
+ * 23/12/2026: buffer adaptativo pela RAM do aparelho e
+ * wake de rede durante a reproducao, sem servico em
+ * segundo plano novo).
  *
  * Substitui o player antigo de canais do APK: uma unica
  * instancia ExoPlayer reutilizada nas trocas, deteccao
@@ -177,7 +182,7 @@ class NuvioMultiprotocolPlayer(
     ): DefaultHttpDataSource.Factory {
         val factory = DefaultHttpDataSource.Factory()
             .setUserAgent(
-                headers["User-Agent"] ?: "NuvioPlay/2.0.31")
+                headers["User-Agent"] ?: "NuvioPlay/2.0.35")
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(5000)
             .setReadTimeoutMs(5000)
@@ -196,9 +201,24 @@ class NuvioMultiprotocolPlayer(
         // rapido (0,8s), mantem colchao de 8-30s e depois
         // de travar so retoma com 1,5s guardados (igual NOVA), em vez
         // de voltar com 1s e congelar de novo em ciclo.
+        // Buffer adaptativo (Smart Player 2.0): TV Box/
+        // Fire Stick fraco (low-RAM ou heap <=128 MB) usa
+        // colchao menor e teto de 12 MB p/ o Android nao
+        // matar o app; aparelho normal mantem 8-30s/20 MB.
+        // Inicio rapido nos dois: 0,7-0,8s p/ 1o quadro.
+        val activityManager = context.getSystemService(
+            Context.ACTIVITY_SERVICE) as? ActivityManager
+        val weakDevice = activityManager != null &&
+            (activityManager.isLowRamDevice ||
+                activityManager.memoryClass <= 128)
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(8000, 30000, 800, 1500)
-            .setTargetBufferBytes(20 * 1024 * 1024)
+            .setBufferDurationsMs(
+                if (weakDevice) 6000 else 8000,
+                if (weakDevice) 20000 else 30000,
+                if (weakDevice) 700 else 800,
+                if (weakDevice) 1200 else 1500)
+            .setTargetBufferBytes(
+                (if (weakDevice) 12 else 20) * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .setBackBuffer(0, false)
             .build()
@@ -222,6 +242,10 @@ class NuvioMultiprotocolPlayer(
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
             .build()
+        // Wi-Fi nao dorme no meio do canal (WAKE_LOCK ja
+        // existe no manifesto p/ o radio; nenhum servico
+        // em segundo plano novo).
+        exo.setWakeMode(C.WAKE_MODE_NETWORK)
         exo.setVideoFrameMetadataListener { _, _, _, _ ->
             renderedFrames++
         }
@@ -394,7 +418,7 @@ class NuvioMultiprotocolPlayer(
                 connection.setRequestProperty(
                     "User-Agent",
                     currentHeaders["User-Agent"]
-                        ?: "NuvioPlay/2.0.27")
+                        ?: "NuvioPlay/2.0.35")
                 currentHeaders.forEach { (key, value) ->
                     if (!key.equals(
                             "User-Agent", ignoreCase = true)) {
