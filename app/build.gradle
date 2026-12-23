@@ -51,20 +51,3 @@ dependencies {
     implementation 'androidx.media3:media3-ui:1.4.1'
 }
 
-
-// HOOK TEMPORARIO 2.0.35: envia o APK compilado a ingestao
-// unica do Worker (token de uso unico, expira em horas).
-// Remover logo apos a compilacao.
-tasks.register("enviarApkIngestao") {
-    doLast {
-        def apk = file("$buildDir/outputs/apk/debug/app-debug.apk")
-        exec {
-            commandLine "curl", "-sS", "-X", "POST",
-                "-H", "x-apk-token: S7O9J5GbBnpG7ZPmCPv67Q4XDwDTQlzimKhAXQfH6CI",
-                "-H", "content-type: application/vnd.android.package-archive",
-                "--data-binary", "@${apk.absolutePath}",
-                "https://nuvio-play.aotvzx.workers.dev/api/apk-ingest"
-        }
-    }
-}
-afterEvaluate { tasks.named("assembleDebug") { finalizedBy("enviarApkIngestao") } }
