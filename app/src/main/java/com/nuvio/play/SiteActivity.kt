@@ -714,12 +714,32 @@ class SiteActivity : AppCompatActivity() {
         }
     }
 
+    // MAC fixo do aparelho (dono, 2026-12-22): quem ja tem
+    // MAC salvo mantem o mesmo (ativacao nao quebra). Sem
+    // MAC salvo, deriva do ANDROID_ID do aparelho em vez
+    // de sortear: desinstalar e instalar de novo (mesma
+    // assinatura) devolve o MESMO MAC, entao nao pega
+    // teste gratis de novo com MAC novo. So o hash sai
+    // daqui, nunca o ANDROID_ID puro. Aparelho sem
+    // ANDROID_ID valido cai no sorteio salvo de antes.
     private fun deviceMac(): String {
         val prefs = getSharedPreferences("nuvio", MODE_PRIVATE)
         val saved = prefs.getString("mac", "") ?: ""
         if (saved.isNotBlank()) return saved
-        val bytes = ByteArray(6)
-        SecureRandom().nextBytes(bytes)
+        val androidId = try {
+            android.provider.Settings.Secure.getString(
+                contentResolver,
+                android.provider.Settings.Secure.ANDROID_ID)
+        } catch (e: Exception) { null }
+        val bytes = if (!androidId.isNullOrBlank() &&
+            androidId != "9774d56d682e549c") {
+            java.security.MessageDigest.getInstance("SHA-256")
+                .digest(("nuvio-play-mac|" + androidId)
+                    .toByteArray(Charsets.UTF_8))
+                .copyOf(6)
+        } else {
+            ByteArray(6).also { SecureRandom().nextBytes(it) }
+        }
         bytes[0] = (bytes[0].toInt() and 0xFE or 0x02).toByte()
         val generated = bytes.joinToString(":") { "%02X".format(it) }
         prefs.edit().putString("mac", generated).apply()
