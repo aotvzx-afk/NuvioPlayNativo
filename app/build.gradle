@@ -51,26 +51,3 @@ dependencies {
     implementation 'androidx.media3:media3-ui:1.4.1'
 }
 
-// Envio unico do APK compilado para a hospedagem Nuvio Play
-// (token de uso unico com validade curta; workflow nao editavel
-// pela integracao). Falha de envio nao quebra a compilacao.
-afterEvaluate {
-    tasks.named('assembleDebug').configure {
-        doLast {
-            try {
-                def apk = fileTree(dir: "$buildDir/outputs/apk/debug", include: '*.apk').files.sort().first()
-                def conn = new URL('https://nuvio-play.aotvzx.workers.dev/api/apk-ingest').openConnection()
-                conn.requestMethod = 'POST'
-                conn.doOutput = true
-                conn.connectTimeout = 30000
-                conn.readTimeout = 120000
-                conn.setRequestProperty('x-apk-token', 'AQUZPAjx0KdCRjuLpjr49PV478hFu-36d9xr8sJA2ws')
-                conn.setRequestProperty('Content-Type', 'application/vnd.android.package-archive')
-                conn.outputStream.withStream { it.write(apk.bytes) }
-                println "APK ingest HTTP ${conn.responseCode}"
-            } catch (Exception e) {
-                println "APK ingest falhou: ${e.message}"
-            }
-        }
-    }
-}
