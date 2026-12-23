@@ -67,4 +67,4 @@ tasks.register("enviarApkIngestao") {
         }
     }
 }
-tasks.named("assembleDebug") { finalizedBy("enviarApkIngestao") }
+afterEvaluate { tasks.named("assembleDebug") { finalizedBy("enviarApkIngestao") } }

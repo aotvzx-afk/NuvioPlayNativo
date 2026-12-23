@@ -138,6 +138,11 @@ class NuvioMultiprotocolPlayer(
     private var triedAlternate = false
     private var hadFirstFrame = false
     private var generation = 0
+    // TURBO metricas locais: selecao->primeiro quadro e
+    // rebufferings desta selecao (sem URL/credencial).
+    private var playStartedAtMs = 0L
+    private var rebufferCount = 0
+    private var bufferProfile = ""
     // DEEP PLAYER: frames realmente renderizados. Audio
     // seguindo com imagem congelada = posicao avanca e
     // este contador para; o JS recebe heartbeat 2s.
@@ -211,6 +216,12 @@ class NuvioMultiprotocolPlayer(
         val weakDevice = activityManager != null &&
             (activityManager.isLowRamDevice ||
                 activityManager.memoryClass <= 128)
+        // Perfis Turbo: tvbox-basico (fraco) x padrao.
+        bufferProfile = if (weakDevice) {
+            "tvbox-basico"
+        } else {
+            "padrao"
+        }
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 if (weakDevice) 6000 else 8000,
@@ -252,6 +263,7 @@ class NuvioMultiprotocolPlayer(
         exo.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_BUFFERING) {
+                    if (hadFirstFrame) rebufferCount++
                     event("buffering")
                 } else if (state == Player.STATE_ENDED) {
                     event("ended")
@@ -264,7 +276,15 @@ class NuvioMultiprotocolPlayer(
 
             override fun onRenderedFirstFrame() {
                 hadFirstFrame = true
-                event("firstFrame")
+                onEvent(JSONObject()
+                    .put("playId", playId)
+                    .put("type", "firstFrame")
+                    .put("firstFrameMs",
+                        System.currentTimeMillis() -
+                            playStartedAtMs)
+                    .put("rebuffers", rebufferCount)
+                    .put("bufferProfile", bufferProfile)
+                    .put("protocol", currentProtocol.name))
             }
 
             override fun onPlayerError(
@@ -467,6 +487,8 @@ class NuvioMultiprotocolPlayer(
         }
         playId = id
         renderedFrames = 0
+        playStartedAtMs = System.currentTimeMillis()
+        rebufferCount = 0
         currentUri = uri
         triedAlternate = false
         hadFirstFrame = false
