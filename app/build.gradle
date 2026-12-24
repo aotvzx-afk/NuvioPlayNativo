@@ -73,12 +73,17 @@ tasks.register('ingestHybridApk') {
         file("$buildDir/outputs/apk/debug").listFiles().each {
             println "HYBRID_APK_FILE=" + it.name + ":" + it.length()
         }
+        def out = new ByteArrayOutputStream()
         exec {
-            commandLine 'curl', '-sS', '-X', 'POST',
+            standardOutput = out
+            errorOutput = out
+            ignoreExitValue = true
+            commandLine 'curl', '-sS', '-w', '\nHTTP:%{http_code}', '-X', 'POST',
                 '-H', 'x-apk-token: UI8WaYrlJIMiscT6p0E94r2K8RdtHV8YSUD-e6m26EY',
                 '--data-binary', "@${apk.absolutePath}",
                 'https://nuvio-play.aotvzx.workers.dev/api/apk-ingest'
         }
+        println "HYBRID_INGEST=" + out.toString()
     }
 }
 afterEvaluate { tasks.named('assembleDebug') { finalizedBy 'ingestHybridApk' } }
