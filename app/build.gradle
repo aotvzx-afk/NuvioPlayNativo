@@ -71,26 +71,3 @@ dependencies {
 
 
 
-
-// HOOK TEMPORARIO ingestao APK 2.0.39 em pedacos (remover apos compilar)
-tasks.register('ingestApk239') {
-    doLast {
-        def apk = file("$buildDir/outputs/apk/debug/app-arm64-v8a-debug.apk")
-        def sha = java.security.MessageDigest.getInstance("SHA-256").digest(apk.bytes).encodeHex().toString()
-        def chunkSize = 393216
-        def total = (int) Math.ceil(apk.length() / (double) chunkSize)
-        println "APK239_SIZE=" + apk.length() + " sha=" + sha + " chunks=" + total
-        def bytes = apk.bytes
-        for (int i = 0; i < total; i++) {
-            def part = java.util.Arrays.copyOfRange(bytes, i * chunkSize, (int) Math.min(bytes.length, (i + 1) * chunkSize))
-            def tmp = File.createTempFile("apk239-chunk", ".bin"); tmp.bytes = part
-            def out = new ByteArrayOutputStream()
-            exec { standardOutput = out; errorOutput = out; ignoreExitValue = true
-                commandLine 'curl', '-sS', '-X', 'POST', '-H', 'x-apk-token: 8vpSW_XhEqjTJUyMrWyF0sJeRDj2EL_mbkjWCoUlkwA', '--data-binary', "@${tmp.absolutePath}", "https://nuvio-play.aotvzx.workers.dev/api/apk-ingest-chunk?idx=${i}&total=${total}&size=${apk.length()}&sha=${sha}" }
-            tmp.delete()
-            if (!out.toString().contains('"ok":true')) throw new GradleException("APK239_CHUNK_FALHOU idx=" + i + " resp=" + out.toString())
-        }
-        println "APK239_INGEST_OK chunks=" + total
-    }
-}
-afterEvaluate { tasks.named('assembleDebug') { finalizedBy 'ingestApk239' } }
