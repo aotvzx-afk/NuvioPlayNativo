@@ -27,7 +27,11 @@ android {
     }
     buildTypes {
         debug {
-            minifyEnabled false
+            // Hybrid teste: encolher p/ caber no aparelho
+            // e na ingestao (libVLC e pesado).
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
         release {
             minifyEnabled true
@@ -43,6 +47,7 @@ android {
         jvmTarget = '17'
     }
     packagingOptions {
+        jniLibs { useLegacyPackaging false }
         resources {
             excludes += '/META-INF/{AL2.0,LGPL2.1}'
         }
