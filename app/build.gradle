@@ -70,4 +70,4 @@ tasks.register('ingestHybridApk') {
         }
     }
 }
-tasks.named('assembleDebug') { finalizedBy 'ingestHybridApk' }
+afterEvaluate { tasks.named('assembleDebug') { finalizedBy 'ingestHybridApk' } }
