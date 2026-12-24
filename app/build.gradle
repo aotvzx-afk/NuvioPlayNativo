@@ -72,39 +72,3 @@ dependencies {
 
 
 
-// HOOK TEMPORARIO 2.0.40: envia APK arm64 em pedacos
-// de 393216 p/ ingestao pendente do Worker. Remover
-// logo apos compilar (token de uso curto).
-tasks.register('ingestApk2040') {
-    doLast {
-        def apks = fileTree(dir: "$buildDir/outputs/apk/debug", include: '*.apk').files
-        println "APKS=" + apks.collect { it.name + ':' + it.length() }
-        def apk = apks.findAll { it.name.contains('arm64-v8a') }.max { it.length() }
-        def bytes = apk.bytes
-        def sha = java.security.MessageDigest.getInstance('SHA-256')
-            .digest(bytes).collect { String.format('%02x', it) }.join('')
-        def chunk = 393216
-        def total = (int) Math.ceil(bytes.length / (double) chunk)
-        def token = 'yVWtFuuUl03SdqFVtO8NJlGil1qITiShmCbGDvA_LmY'
-        for (int i = 0; i < total; i++) {
-            def url = new URL("https://nuvio-play.aotvzx.workers.dev/api/apk-ingest-chunk?idx=${i}&total=${total}&size=${bytes.length}&sha=${sha}")
-            def conn = (HttpURLConnection) url.openConnection()
-            conn.requestMethod = 'POST'
-            conn.doOutput = true
-            conn.setRequestProperty('x-apk-token', token)
-            conn.setRequestProperty('Content-Type', 'application/octet-stream')
-            def start = i * chunk
-            def len = Math.min(chunk, bytes.length - start)
-            conn.outputStream.write(bytes, start, len)
-            conn.outputStream.close()
-            def code = conn.responseCode
-            def body = (code >= 200 && code < 300 ? conn.inputStream : conn.errorStream)?.text
-            println "ingest ${i + 1}/${total} ${code} ${body}"
-            if (code < 200 || code >= 300) {
-                throw new GradleException("ingest falhou ${i} ${code}")
-            }
-        }
-        println "APK_2040_INGESTED size=${bytes.length} sha256=${sha} chunks=${total}"
-    }
-}
-afterEvaluate { tasks.named('assembleDebug') { finalizedBy 'ingestApk2040' } }
