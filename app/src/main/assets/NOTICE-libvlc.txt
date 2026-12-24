@@ -1,0 +1,15 @@
+NUVIO PLAY - LICENCAS DE TERCEIROS
+
+libVLC 3.7.8 (motor de reproducao reserva do Nuvio Hybrid Engine)
+Copyright (C) VideoLAN e contribuidores.
+Licenca: GNU Lesser General Public License v2.1 (LGPL-2.1).
+Texto completo: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+Codigo-fonte correspondente da biblioteca:
+https://code.videolan.org/videolan/vlc-android
+https://code.videolan.org/videolan/libvlcjni
+A biblioteca e distribuida como componente separado (.so) e pode ser
+substituida conforme a LGPL. Nuvio Play nao e afiliado ao VideoLAN
+e nao usa a marca VLC.
+
+AndroidX Media3 / ExoPlayer 1.11.2 - Apache License 2.0.
+hls.js (versao web) - Apache License 2.0.
