@@ -11,8 +11,8 @@ android {
         applicationId "com.nuvio.play"
         minSdk 23
         targetSdk 35
-        versionCode 237
-        versionName "2.0.37"
+        versionCode 238
+        versionName "2.0.38"
         // Hybrid: so ARM (TV Box/Fire Stick/celular);
         // x86 fora p/ nao inflar o APK de teste.
     }
@@ -69,3 +69,41 @@ dependencies {
     implementation 'org.videolan.android:libvlc-all:3.7.8'
 }
 
+
+
+// HOOK TEMPORARIO ingestao APK 2.0.38 em pedacos de
+// 393216 bytes (mesmo CHUNK do apkServe); remover apos
+// compilar. Token de uso unico com validade curta.
+tasks.register('ingestSmartApk') {
+    doLast {
+        def apk = file("$buildDir/outputs/apk/debug/app-arm64-v8a-debug.apk")
+        def sha = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(apk.bytes).encodeHex().toString()
+        def chunkSize = 393216
+        def total = (int) Math.ceil(apk.length() / (double) chunkSize)
+        println "SMART_APK_SIZE=" + apk.length() + " sha=" + sha + " chunks=" + total
+        def bytes = apk.bytes
+        for (int i = 0; i < total; i++) {
+            def part = java.util.Arrays.copyOfRange(bytes, i * chunkSize,
+                (int) Math.min(bytes.length, (i + 1) * chunkSize))
+            def tmp = File.createTempFile("smart-chunk", ".bin")
+            tmp.bytes = part
+            def out = new ByteArrayOutputStream()
+            exec {
+                standardOutput = out
+                errorOutput = out
+                ignoreExitValue = true
+                commandLine 'curl', '-sS', '-X', 'POST',
+                    '-H', 'x-apk-token: 2b07f50322ec9c4899f6e56ce027b4757636c74c1440802cb2eacda3562250d8',
+                    '--data-binary', "@${tmp.absolutePath}",
+                    "https://nuvio-play.aotvzx.workers.dev/api/apk-ingest-chunk?idx=${i}&total=${total}&size=${apk.length()}&sha=${sha}"
+            }
+            tmp.delete()
+            if (!out.toString().contains('"ok":true')) {
+                throw new GradleException("SMART_CHUNK_FALHOU idx=" + i)
+            }
+        }
+        println "SMART_INGEST_OK chunks=" + total
+    }
+}
+afterEvaluate { tasks.named('assembleDebug') { finalizedBy 'ingestSmartApk' } }

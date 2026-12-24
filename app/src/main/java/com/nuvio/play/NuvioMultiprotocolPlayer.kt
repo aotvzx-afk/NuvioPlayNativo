@@ -14,6 +14,8 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
+import androidx.media3.common.Tracks
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -207,6 +209,15 @@ class NuvioMultiprotocolPlayer(
     private var serverKey: String = ""
     private var triedAlternate = false
     private var hadFirstFrame = false
+    // NU SMART PLAYBACK ENGINE 1.0.0 (dono 24/12/2026):
+    // router nativo com teto de 2 fallbacks por play
+    // (protocolo alternativo + libVLC), deteccao de video
+    // tampao finito curto em canal ao vivo e eventos de
+    // duracao/primeiro frame/audio p/ a interface.
+    private var fallbackAttempts = 0
+    private var placeholderSent = false
+    private var audioReadySent = false
+    private var firstFrameSent = false
     private var generation = 0
     // TURBO metricas locais: selecao->primeiro quadro e
     // rebufferings desta selecao (sem URL/credencial).
@@ -234,6 +245,8 @@ class NuvioMultiprotocolPlayer(
                         .put("isPlaying", vlc.isPlaying)
                         .put("state", if (vlc.isPlaying) 3 else 2)
                         .put("engine", "libvlc")
+                        .put("durationMs", vlc.length)
+                        .put("isLive", vlc.length <= 0)
                         .put("protocol", currentProtocol.name))
                 heartbeat.postDelayed(this, 2000)
                 return
@@ -249,6 +262,8 @@ class NuvioMultiprotocolPlayer(
                     .put("isPlaying", exo.isPlaying)
                     .put("state", exo.playbackState)
                     .put("engine", "media3")
+                    .put("durationMs", exo.duration)
+                    .put("isLive", exo.isCurrentMediaItemLive)
                     .put("protocol", currentProtocol.name))
             heartbeat.postDelayed(this, 2000)
         }
@@ -275,6 +290,66 @@ class NuvioMultiprotocolPlayer(
                             "media3"
                         })
                 .put("protocol", currentProtocol.name))
+    }
+
+    // Tampao: este player so toca canal ao vivo (filme/
+    // serie nao passam aqui). Arquivo finito de 3-90s no
+    // lugar do canal (VPLAY: mesmo MP4 de 30s em tudo)
+    // nao e canal: avisa a interface p/ avancar de
+    // caminho, sem tentar o mesmo tampao no outro motor.
+    private fun isPlaceholderDuration(durationMs: Long): Boolean {
+        return durationMs in 3001..90000
+    }
+
+    private fun reportPlaceholder(durationMs: Long): Boolean {
+        if (placeholderSent ||
+            !isPlaceholderDuration(durationMs)) {
+            return false
+        }
+        placeholderSent = true
+        diagnostic("video-tampao", "formato")
+        onEvent(JSONObject()
+            .put("playId", playId)
+            .put("type", "placeholder")
+            .put("durationMs", durationMs)
+            .put("isLive", false)
+            .put("errorClass", "formato")
+            .put("errorCode", "VIDEO_TAMPAO")
+            .put("engine",
+                if (engine == NuvioEngine.LIBVLC) {
+                    "libvlc"
+                } else {
+                    "media3"
+                })
+            .put("protocol", currentProtocol.name))
+        // Para na hora: nao tocar video de estoque nem
+        // segurar a conexao da lista enquanto a interface
+        // avanca p/ o proximo caminho.
+        if (engine == NuvioEngine.LIBVLC) {
+            try { vlcPlayer?.stop() } catch (e: Exception) {}
+        } else {
+            try {
+                player?.stop()
+                player?.clearMediaItems()
+            } catch (e: Exception) {}
+        }
+        return true
+    }
+
+    private fun reportAudioReady(codec: String) {
+        if (audioReadySent) return
+        audioReadySent = true
+        onEvent(JSONObject()
+            .put("playId", playId)
+            .put("type", "audioReady")
+            .put("audioCodec", codec)
+            .put("engine",
+                if (engine == NuvioEngine.LIBVLC) {
+                    "libvlc"
+                } else {
+                    "media3"
+                })
+            .put("protocol", currentProtocol.name))
     }
 
     private fun httpFactory(
@@ -379,6 +454,10 @@ class NuvioMultiprotocolPlayer(
         }
         exo.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_READY &&
+                    reportPlaceholder(player?.duration ?: -1)) {
+                    return
+                }
                 if (state == Player.STATE_BUFFERING) {
                     if (hadFirstFrame) rebufferCount++
                     event("buffering")
@@ -387,12 +466,41 @@ class NuvioMultiprotocolPlayer(
                 }
             }
 
+            override fun onTimelineChanged(
+                timeline: Timeline, reason: Int
+            ) {
+                // Duracao real da resposta (nao da extensao):
+                // manifesto/arquivo finito curto = tampao.
+                val exo = player ?: return
+                if (!exo.isCurrentMediaItemLive) {
+                    reportPlaceholder(exo.duration)
+                }
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                for (group in tracks.groups) {
+                    if (group.type == C.TRACK_TYPE_AUDIO &&
+                        group.isSelected) {
+                        val format = group.getTrackFormat(0)
+                        reportAudioReady(
+                            format.codecs ?: format.sampleMimeType
+                                ?: "")
+                        return
+                    }
+                }
+            }
+
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (isPlaying) event("playing")
             }
 
             override fun onRenderedFirstFrame() {
+                if (placeholderSent) return
+                if (reportPlaceholder(player?.duration ?: -1)) {
+                    return
+                }
                 hadFirstFrame = true
+                firstFrameSent = true
                 onEvent(JSONObject()
                     .put("playId", playId)
                     .put("type", "firstFrame")
@@ -401,6 +509,11 @@ class NuvioMultiprotocolPlayer(
                             playStartedAtMs)
                     .put("rebuffers", rebufferCount)
                     .put("bufferProfile", bufferProfile)
+                    .put("durationMs", player?.duration ?: -1)
+                    .put("isLive",
+                        player?.isCurrentMediaItemLive ?: false)
+                    .put("audioReady", audioReadySent)
+                    .put("engine", "media3")
                     .put("protocol", currentProtocol.name))
             }
 
@@ -412,11 +525,13 @@ class NuvioMultiprotocolPlayer(
                 // que nao e HLS): uma tentativa com o
                 // protocolo alternativo, mesma URL/servidor.
                 if (!hadFirstFrame && !triedAlternate &&
+                    fallbackAttempts < 2 &&
                     errorClass == "formato" &&
                     (currentProtocol == NuvioProtocol.HLS ||
                         currentProtocol ==
                             NuvioProtocol.MPEG_TS)) {
                     triedAlternate = true
+                    fallbackAttempts++
                     val alternate =
                         if (currentProtocol == NuvioProtocol.HLS) {
                             NuvioProtocol.MPEG_TS
@@ -435,6 +550,7 @@ class NuvioMultiprotocolPlayer(
                 // caminho e derrubaria a tentativa).
                 if ((errorClass == "formato" ||
                         errorClass == "desconhecido") &&
+                    fallbackAttempts < 2 &&
                     startVlc(
                         "media3-" + errorClass + "-" +
                             PlaybackException.getErrorCodeName(
@@ -540,6 +656,15 @@ class NuvioMultiprotocolPlayer(
                     -1
                 })
             .put("errorClass", errorClass)
+            .put("fallbackAttempts", fallbackAttempts)
+            .put("audioReady", audioReadySent)
+            .put("placeholder", placeholderSent)
+            .put("durationMs",
+                if (engine == NuvioEngine.LIBVLC) {
+                    vlcPlayer?.length ?: -1
+                } else {
+                    player?.duration ?: -1
+                })
             .put("result", result)
         diagnostics.addLast(item)
         while (diagnostics.size > 20) diagnostics.removeFirst()
@@ -564,8 +689,9 @@ class NuvioMultiprotocolPlayer(
     // alternativo ja foi tentado. Uma tentativa por play.
     private fun startVlc(reason: String): Boolean {
         val uri = currentUri ?: return false
-        if (triedVlc) return false
+        if (triedVlc || fallbackAttempts >= 2) return false
         triedVlc = true
+        fallbackAttempts++
         engineSwitchReason = reason
         val box = container ?: return false
         // Nunca dois tocando: Media3 para e limpa antes.
@@ -607,7 +733,17 @@ class NuvioMultiprotocolPlayer(
             mp.attachViews(layout, null, false, false)
             mp.setEventListener { ev ->
                 when (ev.type) {
+                    org.videolan.libvlc.MediaPlayer.Event.LengthChanged -> {
+                        reportPlaceholder(ev.lengthChanged)
+                    }
                     org.videolan.libvlc.MediaPlayer.Event.Playing -> {
+                        if (reportPlaceholder(
+                                vlcPlayer?.length ?: -1)) {
+                            return@setEventListener
+                        }
+                        if ((vlcPlayer?.audioTracksCount ?: 0) > 0) {
+                            reportAudioReady("libvlc")
+                        }
                         event("playing")
                         // Canal so de audio: sem Vout em 3s,
                         // libera a interface do mesmo jeito.
@@ -624,12 +760,22 @@ class NuvioMultiprotocolPlayer(
                                         System.currentTimeMillis() -
                                             playStartedAtMs)
                                     .put("engine", "libvlc")
+                                    .put("durationMs",
+                                        vlcPlayer?.length ?: -1)
+                                    .put("isLive",
+                                        (vlcPlayer?.length ?: -1) <= 0)
+                                    .put("audioReady",
+                                        audioReadySent)
                                     .put("protocol",
                                         currentProtocol.name))
                             }
                         }, 3000)
                     }
                     org.videolan.libvlc.MediaPlayer.Event.Vout -> {
+                        if (reportPlaceholder(
+                                vlcPlayer?.length ?: -1)) {
+                            return@setEventListener
+                        }
                         if (ev.voutCount > 0 && !vlcFirstFrameSent) {
                             vlcFirstFrameSent = true
                             hadFirstFrame = true
@@ -641,6 +787,11 @@ class NuvioMultiprotocolPlayer(
                                     System.currentTimeMillis() -
                                         playStartedAtMs)
                                 .put("engine", "libvlc")
+                                .put("durationMs",
+                                    vlcPlayer?.length ?: -1)
+                                .put("isLive",
+                                    (vlcPlayer?.length ?: -1) <= 0)
+                                .put("audioReady", audioReadySent)
                                 .put("protocol",
                                     currentProtocol.name))
                         }
@@ -822,6 +973,10 @@ class NuvioMultiprotocolPlayer(
         triedAlternate = false
         triedVlc = false
         hadFirstFrame = false
+        fallbackAttempts = 0
+        placeholderSent = false
+        audioReadySent = false
+        firstFrameSent = false
         val gen = ++generation
         serverKey = server.ifBlank { uri.host ?: "" }
         currentHeaders = headers.ifEmpty {
