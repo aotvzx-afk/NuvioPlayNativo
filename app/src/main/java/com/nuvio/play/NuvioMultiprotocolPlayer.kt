@@ -17,6 +17,8 @@ import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.Tracks
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -558,11 +560,36 @@ class NuvioMultiprotocolPlayer(
                     return
                 }
                 diagnostic("erro", errorClass)
-                event(
-                    "error",
-                    PlaybackException.getErrorCodeName(
-                        error.errorCode),
-                    errorClass)
+                // Detalhe p/ a web sem credencial: status
+                // HTTP (403/404/5xx) e classe da causa,
+                // nunca URL/token/header.
+                var cause: Throwable? = error.cause
+                var httpStatus = 0
+                var causeClass = ""
+                while (cause != null) {
+                    if (causeClass.isEmpty()) {
+                        causeClass =
+                            cause.javaClass.simpleName
+                    }
+                    if (cause is
+                        HttpDataSource
+                            .InvalidResponseCodeException) {
+                        httpStatus = cause.responseCode
+                        break
+                    }
+                    cause = cause.cause
+                }
+                onEvent(JSONObject()
+                    .put("playId", playId)
+                    .put("type", "error")
+                    .put("errorCode",
+                        PlaybackException.getErrorCodeName(
+                            error.errorCode))
+                    .put("errorClass", errorClass)
+                    .put("httpStatus", httpStatus)
+                    .put("causeClass", causeClass)
+                    .put("engine", "media3")
+                    .put("protocol", currentProtocol.name))
             }
         })
         val playerView = PlayerView(context)
@@ -874,14 +901,20 @@ class NuvioMultiprotocolPlayer(
         return when (protocol) {
             NuvioProtocol.HLS -> HlsMediaSource.Factory(http)
                 .setAllowChunklessPreparation(true)
+                .setLoadErrorHandlingPolicy(
+                    DefaultLoadErrorHandlingPolicy(3))
                 .createMediaSource(item)
             NuvioProtocol.DASH -> DashMediaSource.Factory(http)
+                .setLoadErrorHandlingPolicy(
+                    DefaultLoadErrorHandlingPolicy(3))
                 .createMediaSource(item)
             NuvioProtocol.RTSP -> RtspMediaSource.Factory()
                 .createMediaSource(item)
             else -> ProgressiveMediaSource.Factory(
                 http,
                 DefaultExtractorsFactory())
+                .setLoadErrorHandlingPolicy(
+                    DefaultLoadErrorHandlingPolicy(3))
                 .createMediaSource(item)
         }
     }
@@ -1069,10 +1102,14 @@ class NuvioMultiprotocolPlayer(
         generation++
         heartbeat.removeCallbacks(heartbeatTick)
         releaseVlc()
+        try { probePool.shutdownNow() } catch (e: Exception) {}
+        try { view?.player = null } catch (e: Exception) {}
         player?.release()
         player = null
         view = null
         container = null
         vlcLayout = null
+        diagnostics.clear()
+        serverHeaders.clear()
     }
 }

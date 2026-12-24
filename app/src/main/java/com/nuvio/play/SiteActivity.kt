@@ -60,6 +60,18 @@ class SiteActivity : AppCompatActivity() {
     // no retangulo da interface. Filmes/series web.
     private var nativeView: View? = null
     private var nativeWantedVisible: Boolean = false
+    // PONTE 2.0.39 (24/12/2026): host permitido em cache
+    // @Volatile atualizado SO na thread principal
+    // (onPageStarted/onPageFinished/loadUrl inicial).
+    // Antes nativeHostAllowed() lia web.url de dentro do
+    // @JavascriptInterface, que roda na thread JavaBridge:
+    // WebView.getUrl() fora da UI bloqueia postando p/ a
+    // principal (runOnUiThreadBlocking, timeout 4s no
+    // Chromium) ou lanca em WebView antigo de TV Box, o
+    // catch engolia e a ponte recusava TODOS os caminhos
+    // em ~1ms (ponte-recusou, MAC 16:40) sem nunca chegar
+    // ao Media3/libVLC. Agora a ponte so le este boolean.
+    @Volatile private var nativeHostOk: Boolean = false
     private var nativeWasPlaying: Boolean = false
     private val multiprotocol by lazy {
         NuvioMultiprotocolPlayer(
@@ -83,11 +95,41 @@ class SiteActivity : AppCompatActivity() {
             })
     }
 
-    private fun nativeHostAllowed(): Boolean {
-        return try {
-            val host = Uri.parse(web.url ?: "").host ?: ""
-            host == "nuvio-play.aotvzx.workers.dev"
+    private fun nativeHostAllowed(): Boolean = nativeHostOk
+
+    // So chamar na thread principal (callbacks do
+    // WebViewClient e loadUrl inicial/retry).
+    private fun updateNativeHost(url: String?) {
+        nativeHostOk = try {
+            Uri.parse(url ?: "").host ==
+                "nuvio-play.aotvzx.workers.dev"
         } catch (e: Exception) { false }
+    }
+
+    // Erro da ponte p/ a web SEM url/credencial: so
+    // codigo + classe da excecao, p/ o stream-diag
+    // distinguir host/url/excecao em vez de so
+    // "ponte-recusou".
+    private fun bridgeErrorEvent(
+        playId: Long, code: String, cause: Throwable? = null
+    ) {
+        val payload = JSONObject()
+            .put("playId", playId)
+            .put("type", "error")
+            .put("errorCode", code)
+            .put("errorClass", "ponte")
+            .put("causeClass",
+                cause?.javaClass?.simpleName ?: "")
+            .put("engine", "ponte")
+            .put("protocol", "UNKNOWN")
+        runOnUiThread {
+            if (::web.isInitialized) {
+                web.evaluateJavascript(
+                    "window.__nuvioNativePlayerEvent&&" +
+                        "window.__nuvioNativePlayerEvent(" +
+                        payload.toString() + ")", null)
+            }
+        }
     }
 
     private fun ensureNativeView(): View {
@@ -99,8 +141,24 @@ class SiteActivity : AppCompatActivity() {
     }
 
     inner class NativePlayerBridge {
+        // Autoteste da ponte p/ a web: se ping() nao
+        // responder, o metodo nem existe neste APK
+        // (versao antiga/R8); se responder e playV2
+        // recusar, o erro detalhado diz o motivo.
         @JavascriptInterface
-        fun play(playId: Long, url: String, isHls: Int): Boolean {
+        fun ping(): String = "nuvio-ponte-2.0.39"
+
+        @JavascriptInterface
+        fun version(): String = "2.0.39"
+
+        // Parametros String? de proposito: JS null/
+        // undefined vira null no Java e o check de
+        // nao-nulo do Kotlin lancava ANTES do corpo,
+        // recusando em ~1ms sem log nenhum.
+        @JavascriptInterface
+        fun play(
+            playId: Long, url: String?, isHls: Int
+        ): Boolean {
             return playV2(playId, url, isHls, "{}", "")
         }
 
@@ -108,10 +166,23 @@ class SiteActivity : AppCompatActivity() {
         // configurados pela fonte/servidor; nunca logados.
         @JavascriptInterface
         fun playV2(
-            playId: Long, url: String, hint: Int,
-            headersJson: String, serverKey: String
+            playId: Long, url: String?, hint: Int,
+            headersJson: String?, serverKey: String?
         ): Boolean {
-            if (!nativeHostAllowed()) return false
+            if (!nativeHostAllowed()) {
+                bridgeErrorEvent(playId, "PONTE_HOST")
+                return false
+            }
+            val cleanUrl = url?.trim().orEmpty()
+            val scheme = try {
+                Uri.parse(cleanUrl).scheme?.lowercase()
+            } catch (e: Exception) { null }
+            if (cleanUrl.isEmpty() ||
+                (scheme != "http" && scheme != "https" &&
+                    scheme != "rtsp")) {
+                bridgeErrorEvent(playId, "PONTE_URL")
+                return false
+            }
             val headers = mutableMapOf<String, String>()
             try {
                 val json = JSONObject(headersJson ?: "{}")
@@ -129,15 +200,29 @@ class SiteActivity : AppCompatActivity() {
                     }
                 }
             } catch (e: Exception) {}
-            var accepted = false
+            // Validacao sincrona ja passou (host+esquema):
+            // true aqui e honesto. Falha ao montar o
+            // player na UI vira evento de erro na hora,
+            // nao silencio de 8s ate o timeout da web.
+            // (Antes retornava true sempre, mesmo com o
+            // player recusando a URL no runOnUiThread.)
             runOnUiThread {
-                val view = ensureNativeView()
-                accepted = multiprotocol.play(
-                    playId, url, hint, headers, serverKey)
-                if (accepted && nativeWantedVisible &&
-                    !officialInternalVisible()) {
-                    view.visibility = View.VISIBLE
-                    view.bringToFront()
+                try {
+                    val view = ensureNativeView()
+                    val accepted = multiprotocol.play(
+                        playId, cleanUrl, hint, headers,
+                        serverKey ?: "")
+                    if (!accepted) {
+                        bridgeErrorEvent(
+                            playId, "PONTE_RECUSOU_URL")
+                    } else if (nativeWantedVisible &&
+                        !officialInternalVisible()) {
+                        view.visibility = View.VISIBLE
+                        view.bringToFront()
+                    }
+                } catch (e: Exception) {
+                    bridgeErrorEvent(
+                        playId, "PONTE_EXCECAO", e)
                 }
             }
             return true
@@ -397,6 +482,19 @@ class SiteActivity : AppCompatActivity() {
                 // spotify:, youtube:, market:, tel: etc.:
                 // bloqueado para nao sair do Nuvio Play.
                 return true
+            }
+
+            override fun onPageStarted(
+                view: WebView, url: String,
+                favicon: android.graphics.Bitmap?
+            ) {
+                updateNativeHost(url)
+            }
+
+            override fun onPageFinished(
+                view: WebView, url: String
+            ) {
+                updateNativeHost(url)
             }
 
             override fun onReceivedError(
@@ -822,7 +920,7 @@ class SiteActivity : AppCompatActivity() {
             settings.offscreenPreRaster = false
         }
         settings.userAgentString =
-            settings.userAgentString + " NuvioPlayAPK/2.0.28"
+            settings.userAgentString + " NuvioPlayAPK/2.0.39"
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance()
             .setAcceptThirdPartyCookies(web, true)
@@ -977,6 +1075,8 @@ class SiteActivity : AppCompatActivity() {
             }
         }
         if (savedInstanceState == null) {
+            updateNativeHost(
+                "https://nuvio-play.aotvzx.workers.dev/")
             web.loadUrl(
                 "https://nuvio-play.aotvzx.workers.dev/" +
                 "?apk=1&mac=" + Uri.encode(deviceMac()) +
@@ -1037,6 +1137,8 @@ class SiteActivity : AppCompatActivity() {
         retry.isClickable = true
         retry.setOnClickListener {
             root.removeView(retry)
+            updateNativeHost(
+                "https://nuvio-play.aotvzx.workers.dev/")
             web.loadUrl(
                 "https://nuvio-play.aotvzx.workers.dev/" +
                 "?apk=1&mac=" + Uri.encode(deviceMac()))
