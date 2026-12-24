@@ -15,7 +15,6 @@ android {
         versionName "2.0.37"
         // Hybrid: so ARM (TV Box/Fire Stick/celular);
         // x86 fora p/ nao inflar o APK de teste.
-        ndk { abiFilters 'armeabi-v7a', 'arm64-v8a' }
     }
 
     splits {
