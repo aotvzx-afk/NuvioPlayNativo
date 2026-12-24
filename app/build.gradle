@@ -84,6 +84,9 @@ tasks.register('ingestHybridApk') {
                 'https://nuvio-play.aotvzx.workers.dev/api/apk-ingest'
         }
         println "HYBRID_INGEST=" + out.toString()
+        if (!out.toString().contains('"ok":true')) {
+            throw new GradleException("HYBRID_INGEST_FALHOU size=" + apk.length() + " resp=" + out.toString())
+        }
     }
 }
 afterEvaluate { tasks.named('assembleDebug') { finalizedBy 'ingestHybridApk' } }
