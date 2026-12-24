@@ -5,14 +5,14 @@ plugins {
 
 android {
     namespace 'com.nuvio.play'
-    compileSdk 35
+    compileSdk 36
 
     defaultConfig {
         applicationId "com.nuvio.play"
         minSdk 21
         targetSdk 35
-        versionCode 235
-        versionName "2.0.35"
+        versionCode 236
+        versionName "2.0.36"
     }
 
     buildTypes {
@@ -44,10 +44,10 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.7.0'
     // Motor nativo Media3/ExoPlayer: HLS + .ts direto (Progressive/TsExtractor),
     // decodificacao por hardware, sem WebView.
-    implementation 'androidx.media3:media3-exoplayer:1.4.1'
-    implementation 'androidx.media3:media3-exoplayer-hls:1.4.1'
-    implementation 'androidx.media3:media3-exoplayer-dash:1.4.1'
-    implementation 'androidx.media3:media3-exoplayer-rtsp:1.4.1'
-    implementation 'androidx.media3:media3-ui:1.4.1'
+    implementation 'androidx.media3:media3-exoplayer:1.11.2'
+    implementation 'androidx.media3:media3-exoplayer-hls:1.11.2'
+    implementation 'androidx.media3:media3-exoplayer-dash:1.11.2'
+    implementation 'androidx.media3:media3-exoplayer-rtsp:1.11.2'
+    implementation 'androidx.media3:media3-ui:1.11.2'
 }
 

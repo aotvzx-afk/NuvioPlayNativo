@@ -187,10 +187,10 @@ class NuvioMultiprotocolPlayer(
     ): DefaultHttpDataSource.Factory {
         val factory = DefaultHttpDataSource.Factory()
             .setUserAgent(
-                headers["User-Agent"] ?: "NuvioPlay/2.0.35")
+                headers["User-Agent"] ?: "NuvioPlayer/1.0")
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(5000)
-            .setReadTimeoutMs(5000)
+            .setConnectTimeoutMs(8000)
+            .setReadTimeoutMs(12000)
         val extra = headers.filterKeys {
             !it.equals("User-Agent", ignoreCase = true)
         }
@@ -213,23 +213,43 @@ class NuvioMultiprotocolPlayer(
         // Inicio rapido nos dois: 0,7-0,8s p/ 1o quadro.
         val activityManager = context.getSystemService(
             Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memoryClassMb = activityManager?.memoryClass ?: 0
         val weakDevice = activityManager != null &&
             (activityManager.isLowRamDevice ||
-                activityManager.memoryClass <= 128)
-        // Perfis Turbo: tvbox-basico (fraco) x padrao.
-        bufferProfile = if (weakDevice) {
-            "tvbox-basico"
-        } else {
-            "padrao"
+                memoryClassMb <= 128)
+        // NU PLAYER ENGINE (23/12/2026): 3 perfis nomeados.
+        // tvbox-basico = buffer do dono 1500/12000/500/1000
+        // (inicio 0,5s, retomada 1,0s: mais rapido que os
+        // 0,7-0,8s/1,2-1,5s anteriores), teto 12 MB p/ TV
+        // Box fraca. intermediario: colchao 6-20s/16 MB.
+        // potente (heap >=256 MB): 8-30s/24 MB adaptativo.
+        // Inicio/retomada rapidos do dono valem nos tres.
+        val strongDevice = !weakDevice && memoryClassMb >= 256
+        bufferProfile = when {
+            weakDevice -> "tvbox-basico"
+            strongDevice -> "potente"
+            else -> "intermediario"
         }
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                if (weakDevice) 6000 else 8000,
-                if (weakDevice) 20000 else 30000,
-                if (weakDevice) 700 else 800,
-                if (weakDevice) 1200 else 1500)
+                when (bufferProfile) {
+                    "tvbox-basico" -> 1500
+                    "potente" -> 8000
+                    else -> 6000
+                },
+                when (bufferProfile) {
+                    "tvbox-basico" -> 12000
+                    "potente" -> 30000
+                    else -> 20000
+                },
+                500,
+                1000)
             .setTargetBufferBytes(
-                (if (weakDevice) 12 else 20) * 1024 * 1024)
+                (when (bufferProfile) {
+                    "tvbox-basico" -> 12
+                    "potente" -> 24
+                    else -> 16
+                }) * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .setBackBuffer(0, false)
             .build()
@@ -257,6 +277,8 @@ class NuvioMultiprotocolPlayer(
         // existe no manifesto p/ o radio; nenhum servico
         // em segundo plano novo).
         exo.setWakeMode(C.WAKE_MODE_NETWORK)
+        exo.repeatMode = Player.REPEAT_MODE_OFF
+        exo.playWhenReady = true
         exo.setVideoFrameMetadataListener { _, _, _, _ ->
             renderedFrames++
         }
@@ -382,7 +404,20 @@ class NuvioMultiprotocolPlayer(
     private fun mediaSource(
         uri: Uri, protocol: NuvioProtocol
     ): MediaSource {
-        val item = MediaItem.Builder().setUri(uri)
+        // Dica de mime por protocolo (dono 23/12): HLS
+        // application/x-mpegURL; MPEG-TS direto video/mp2t
+        // (ANCONECT nunca forca HLS: HLS dela da 404 e o
+        // proxy e recusado); DASH application/dash+xml.
+        // Protocolo conhecido nao espera sonda.
+        val mimeType = when (protocol) {
+            NuvioProtocol.HLS -> "application/x-mpegURL"
+            NuvioProtocol.MPEG_TS -> "video/mp2t"
+            NuvioProtocol.DASH -> "application/dash+xml"
+            else -> null
+        }
+        val itemBuilder = MediaItem.Builder().setUri(uri)
+        if (mimeType != null) itemBuilder.setMimeType(mimeType)
+        val item = itemBuilder
             // Ao vivo longe da borda: alvo 10s atras evita
             // stall por segmento ainda nao publicado.
             .setLiveConfiguration(
@@ -438,7 +473,7 @@ class NuvioMultiprotocolPlayer(
                 connection.setRequestProperty(
                     "User-Agent",
                     currentHeaders["User-Agent"]
-                        ?: "NuvioPlay/2.0.35")
+                        ?: "NuvioPlayer/1.0")
                 currentHeaders.forEach { (key, value) ->
                     if (!key.equals(
                             "User-Agent", ignoreCase = true)) {
