@@ -10,6 +10,7 @@ import android.view.MotionEvent
 import android.view.View
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -120,6 +121,55 @@ object NuvioStreamDetector {
             return NuvioProtocol.MPEG_TS
         }
         return NuvioProtocol.UNKNOWN
+    }
+}
+
+/**
+ * SmartMediaResolver (dono 23/12/2026): unico ponto que
+ * monta o MediaItem. Valida http/https/rtsp, mime pela
+ * dica declarada/protocolo detectado (extensao .m3u8/.mpd,
+ * query, hint): HLS = APPLICATION_M3U8, DASH =
+ * APPLICATION_MPD, MPEG-TS direto = video/mp2t (ANCONECT
+ * nunca forca HLS). Protocolo conhecido nao espera sonda.
+ * Headers NAO vao em RequestMetadata vazio: vao ligados
+ * de verdade na fonte HTTP (DefaultHttpDataSource
+ * defaultRequestProperties por reproducao, em httpFactory),
+ * preservando User-Agent/Referer/Authorization da lista
+ * sem expor em log/metrica.
+ */
+object SmartMediaResolver {
+    fun isSupportedScheme(uri: Uri): Boolean {
+        return when ((uri.scheme ?: "").lowercase()) {
+            "http", "https", "rtsp" -> true
+            else -> false
+        }
+    }
+
+    fun mimeType(protocol: NuvioProtocol): String? {
+        return when (protocol) {
+            NuvioProtocol.HLS -> MimeTypes.APPLICATION_M3U8
+            NuvioProtocol.DASH -> MimeTypes.APPLICATION_MPD
+            NuvioProtocol.MPEG_TS -> MimeTypes.VIDEO_MP2T
+            else -> null
+        }
+    }
+
+    fun createMediaItem(
+        uri: Uri, protocol: NuvioProtocol
+    ): MediaItem {
+        val builder = MediaItem.Builder().setUri(uri)
+        mimeType(protocol)?.let { builder.setMimeType(it) }
+        // Ao vivo longe da borda: alvo 10s atras evita
+        // stall por segmento ainda nao publicado.
+        builder.setLiveConfiguration(
+            MediaItem.LiveConfiguration.Builder()
+                .setTargetOffsetMs(10000)
+                .setMinOffsetMs(6000)
+                .setMaxOffsetMs(20000)
+                .setMinPlaybackSpeed(0.97f)
+                .setMaxPlaybackSpeed(1.03f)
+                .build())
+        return builder.build()
     }
 }
 
@@ -404,31 +454,8 @@ class NuvioMultiprotocolPlayer(
     private fun mediaSource(
         uri: Uri, protocol: NuvioProtocol
     ): MediaSource {
-        // Dica de mime por protocolo (dono 23/12): HLS
-        // application/x-mpegURL; MPEG-TS direto video/mp2t
-        // (ANCONECT nunca forca HLS: HLS dela da 404 e o
-        // proxy e recusado); DASH application/dash+xml.
-        // Protocolo conhecido nao espera sonda.
-        val mimeType = when (protocol) {
-            NuvioProtocol.HLS -> "application/x-mpegURL"
-            NuvioProtocol.MPEG_TS -> "video/mp2t"
-            NuvioProtocol.DASH -> "application/dash+xml"
-            else -> null
-        }
-        val itemBuilder = MediaItem.Builder().setUri(uri)
-        if (mimeType != null) itemBuilder.setMimeType(mimeType)
-        val item = itemBuilder
-            // Ao vivo longe da borda: alvo 10s atras evita
-            // stall por segmento ainda nao publicado.
-            .setLiveConfiguration(
-                MediaItem.LiveConfiguration.Builder()
-                    .setTargetOffsetMs(10000)
-                    .setMinOffsetMs(6000)
-                    .setMaxOffsetMs(20000)
-                    .setMinPlaybackSpeed(0.97f)
-                    .setMaxPlaybackSpeed(1.03f)
-                    .build())
-            .build()
+        val item = SmartMediaResolver.createMediaItem(
+            uri, protocol)
         val http = httpFactory(currentHeaders)
         return when (protocol) {
             NuvioProtocol.HLS -> HlsMediaSource.Factory(http)
@@ -515,9 +542,7 @@ class NuvioMultiprotocolPlayer(
         val uri = try { Uri.parse(url) } catch (e: Exception) {
             return false
         }
-        val scheme = (uri.scheme ?: "").lowercase()
-        if (scheme != "http" && scheme != "https" &&
-            scheme != "rtsp") {
+        if (!SmartMediaResolver.isSupportedScheme(uri)) {
             return false
         }
         playId = id
