@@ -60,7 +60,7 @@ class SiteActivity : AppCompatActivity() {
     // no retangulo da interface. Filmes/series web.
     private var nativeView: View? = null
     private var nativeWantedVisible: Boolean = false
-    // PONTE 2.0.39 (24/12/2026): host permitido em cache
+    // PONTE 2.0.40 (24/12/2026): host permitido em cache
     // @Volatile atualizado SO na thread principal
     // (onPageStarted/onPageFinished/loadUrl inicial).
     // Antes nativeHostAllowed() lia web.url de dentro do
@@ -146,10 +146,10 @@ class SiteActivity : AppCompatActivity() {
         // (versao antiga/R8); se responder e playV2
         // recusar, o erro detalhado diz o motivo.
         @JavascriptInterface
-        fun ping(): String = "nuvio-ponte-2.0.39"
+        fun ping(): String = "nuvio-ponte-2.0.40"
 
         @JavascriptInterface
-        fun version(): String = "2.0.39"
+        fun version(): String = "2.0.40"
 
         // Parametros String? de proposito: JS null/
         // undefined vira null no Java e o check de
@@ -263,6 +263,20 @@ class SiteActivity : AppCompatActivity() {
             runOnUiThread {
                 multiprotocol.setVolume(volume)
             }
+        }
+
+        // COVER NATIVO (dono 24/12/2026): web pede
+        // preenchimento total so neste APK; APK antigo
+        // nao tem o metodo e segue como estava.
+        @JavascriptInterface
+        fun setVideoFillMode(mode: String?): Boolean {
+            if (!nativeHostAllowed()) return false
+            val cover = mode == "cover"
+            runOnUiThread {
+                ensureNativeView()
+                multiprotocol.setVideoFillMode(cover)
+            }
+            return true
         }
 
         @JavascriptInterface
@@ -920,7 +934,7 @@ class SiteActivity : AppCompatActivity() {
             settings.offscreenPreRaster = false
         }
         settings.userAgentString =
-            settings.userAgentString + " NuvioPlayAPK/2.0.39"
+            settings.userAgentString + " NuvioPlayAPK/2.0.40"
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance()
             .setAcceptThirdPartyCookies(web, true)

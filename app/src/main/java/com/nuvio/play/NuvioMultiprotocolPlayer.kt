@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
@@ -199,6 +200,14 @@ class NuvioMultiprotocolPlayer(
     private var libVlc: LibVLC? = null
     private var vlcPlayer: org.videolan.libvlc.MediaPlayer? = null
     private var vlcLayout: VLCVideoLayout? = null
+    // COVER NATIVO 2.0.40 (dono 24/12/2026): previa e
+    // ampliado preenchem a caixa sem faixa preta, sem
+    // deformar e sem tocar motor/buffer/qualidade.
+    // Media3 usa RESIZE_MODE_ZOOM; libVLC reserva usa
+    // escala proporcional da superficie (mesmo corte).
+    private var videoFillCover = true
+    private var vlcVideoWidth = 0
+    private var vlcVideoHeight = 0
     private var triedVlc = false
     private var vlcFirstFrameSent = false
     private var vlcBufferingCount = 0
@@ -370,6 +379,53 @@ class NuvioMultiprotocolPlayer(
             factory.setDefaultRequestProperties(extra)
         }
         return factory
+    }
+
+    fun setVideoFillMode(cover: Boolean) {
+        videoFillCover = cover
+        view?.resizeMode = if (cover) {
+            AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+        } else {
+            AspectRatioFrameLayout.RESIZE_MODE_FIT
+        }
+        applyVlcFill()
+    }
+
+    private fun applyVlcFill() {
+        val layout = vlcLayout ?: return
+        val box = container ?: return
+        if (!videoFillCover || vlcVideoWidth <= 0 ||
+            vlcVideoHeight <= 0 || box.width <= 0 ||
+            box.height <= 0) {
+            val lp = layout.layoutParams
+            if (lp == null ||
+                lp.width != FrameLayout.LayoutParams.MATCH_PARENT ||
+                lp.height != FrameLayout.LayoutParams.MATCH_PARENT) {
+                layout.layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT)
+            }
+            return
+        }
+        // Superficie maior que a caixa, centrada e
+        // recortada pela caixa: cover proporcional,
+        // mesmo corte minimo do Media3 ZOOM, sem
+        // mudar resolucao/bitrate/decodificacao.
+        val scale = maxOf(
+            box.width.toFloat() / vlcVideoWidth,
+            box.height.toFloat() / vlcVideoHeight)
+        val width = kotlin.math.ceil(
+            vlcVideoWidth * scale).toInt()
+            .coerceAtLeast(box.width)
+        val height = kotlin.math.ceil(
+            vlcVideoHeight * scale).toInt()
+            .coerceAtLeast(box.height)
+        val lp = layout.layoutParams
+        if (lp == null || lp.width != width ||
+            lp.height != height) {
+            layout.layoutParams = FrameLayout.LayoutParams(
+                width, height, Gravity.CENTER)
+        }
     }
 
     fun ensureView(): View {
@@ -598,8 +654,11 @@ class NuvioMultiprotocolPlayer(
         // Logo/artwork do canal nunca cobre o video.
         playerView.useArtwork = false
         playerView.defaultArtwork = null
-        playerView.resizeMode =
+        playerView.resizeMode = if (videoFillCover) {
+            AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+        } else {
             AspectRatioFrameLayout.RESIZE_MODE_FIT
+        }
         playerView.keepScreenOn = true
         playerView.isFocusable = false
         playerView.isFocusableInTouchMode = false
@@ -650,6 +709,10 @@ class NuvioMultiprotocolPlayer(
                     v.top / density + motion.y / density)
             }
             true
+        }
+        box.addOnLayoutChangeListener { _, _, _, _, _,
+                _, _, _, _ ->
+            applyVlcFill()
         }
         container = box
         return box
@@ -705,6 +768,8 @@ class NuvioMultiprotocolPlayer(
         vlcPlayer = null
         try { libVlc?.release() } catch (e: Exception) {}
         libVlc = null
+        vlcVideoWidth = 0
+        vlcVideoHeight = 0
         vlcLayout?.visibility = View.GONE
         if (engine == NuvioEngine.LIBVLC) {
             engine = NuvioEngine.MEDIA3
@@ -799,6 +864,19 @@ class NuvioMultiprotocolPlayer(
                         }, 3000)
                     }
                     org.videolan.libvlc.MediaPlayer.Event.Vout -> {
+                        try {
+                            val track = vlcPlayer
+                                ?.currentVideoTrack
+                            if (track != null &&
+                                track.width > 0 &&
+                                track.height > 0) {
+                                vlcVideoWidth = track.width
+                                vlcVideoHeight = track.height
+                                container?.post {
+                                    applyVlcFill()
+                                }
+                            }
+                        } catch (e: Exception) {}
                         if (reportPlaceholder(
                                 vlcPlayer?.length ?: -1)) {
                             return@setEventListener
