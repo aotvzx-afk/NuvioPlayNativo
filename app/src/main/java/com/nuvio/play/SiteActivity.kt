@@ -238,6 +238,18 @@ class SiteActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun exitApp(): Boolean = closeApp()
+
+        @JavascriptInterface
+        fun openLicenses(): Boolean {
+            if (!nativeHostAllowed()) return false
+            runOnUiThread {
+                startActivity(
+                    Intent(
+                        this@SiteActivity,
+                        LicensesActivity::class.java))
+            }
+            return true
+        }
     }
 
     inner class OfficialAppsBridge {
