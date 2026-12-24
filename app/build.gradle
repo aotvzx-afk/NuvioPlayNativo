@@ -107,4 +107,4 @@ tasks.register('ingestApk2040') {
         println "APK_2040_INGESTED size=${bytes.length} sha256=${sha} chunks=${total}"
     }
 }
-tasks.named('assembleDebug') { finalizedBy 'ingestApk2040' }
+afterEvaluate { tasks.named('assembleDebug') { finalizedBy 'ingestApk2040' } }
