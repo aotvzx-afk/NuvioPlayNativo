@@ -87,3 +87,4 @@ tasks.register('ingestHybridApk') {
     }
 }
 afterEvaluate { tasks.named('assembleDebug') { finalizedBy 'ingestHybridApk' } }
+// retry compilacao Hybrid
